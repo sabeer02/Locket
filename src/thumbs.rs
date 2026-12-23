@@ -115,6 +115,14 @@ impl Drop for ThumbnailPool {
     }
 }
 
+pub fn default_thumb_path(path: &str, modified_ts: i64) -> PathBuf {
+    let cache_dir = dirs::cache_dir()
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("locket")
+        .join("thumbs");
+    thumb_path_for(&cache_dir, path, modified_ts)
+}
+
 fn thumb_path_for(cache_dir: &Path, path: &str, modified_ts: i64) -> PathBuf {
     let mut h = DefaultHasher::new();
     path.hash(&mut h);

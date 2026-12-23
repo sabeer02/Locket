@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::rc::Rc;
@@ -80,6 +81,9 @@ pub struct AppController {
 
     // App state
     selected_folder: Rc<Cell<Option<i64>>>,
+    all_media_collapsed: Rc<Cell<bool>>,
+    expanded_folders: Rc<RefCell<HashSet<i64>>>,
+    folders_toggle_all_btn: gtk4::Button,
     media_filter: Rc<Cell<MediaFilter>>,
     sort_field: Rc<Cell<SortField>>,
     base_sort_field: Rc<Cell<SortField>>,
@@ -267,23 +271,41 @@ impl AppController {
         explorer_header.append(&add_folder_btn);
         explorer_header.append(&sidebar_toggle_btn);
 
-        // Cumulative "All Media" row.
-        let (all_media_btn, all_count_label) = make_sidebar_filter_row("All Media", false);
-        all_media_btn.add_css_class("active");
+        // Cumulative "All Media" row (collapsed by default).
+        let all_media_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+        let all_chevron_btn = gtk4::Button::with_label("▸");
+        all_chevron_btn.add_css_class("folder-chevron-btn");
+        all_chevron_btn.set_tooltip_text(Some("Collapse / expand Images & Videos"));
 
-        // Sub-section under All Media: Images & Videos (GIFs included as Videos).
+        let (all_media_btn, all_count_label) = make_sidebar_filter_row("All Media", false);
+        all_media_btn.set_hexpand(true);
+        all_media_btn.add_css_class("active");
+        all_media_row.append(&all_chevron_btn);
+        all_media_row.append(&all_media_btn);
+
+        // Sub-section under All Media: Images & Videos (collapsed by default).
         let type_sub_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
         type_sub_box.add_css_class("sidebar-subsection");
+        type_sub_box.set_visible(false);
         let (images_filter_btn, images_count_label) = make_sidebar_filter_row("Images", true);
         let (videos_filter_btn, videos_count_label) = make_sidebar_filter_row("Videos", true);
         videos_filter_btn.set_tooltip_text(Some("Videos and GIFs"));
         type_sub_box.append(&images_filter_btn);
         type_sub_box.append(&videos_filter_btn);
 
+        let folders_header = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        folders_header.set_margin_top(10);
         let folders_title = gtk4::Label::new(Some("FOLDERS"));
         folders_title.add_css_class("sidebar-title");
         folders_title.set_halign(gtk4::Align::Start);
-        folders_title.set_margin_top(10);
+        folders_title.set_hexpand(true);
+
+        let folders_toggle_all_btn = gtk4::Button::with_label("▸");
+        folders_toggle_all_btn.add_css_class("folder-chevron-btn");
+        folders_toggle_all_btn.set_tooltip_text(Some("Expand / collapse all folders"));
+
+        folders_header.append(&folders_title);
+        folders_header.append(&folders_toggle_all_btn);
 
         let folders_scroll = gtk4::ScrolledWindow::new();
         folders_scroll.set_vexpand(true);
@@ -299,9 +321,9 @@ impl AppController {
         status_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
 
         sidebar.append(&explorer_header);
-        sidebar.append(&all_media_btn);
+        sidebar.append(&all_media_row);
         sidebar.append(&type_sub_box);
-        sidebar.append(&folders_title);
+        sidebar.append(&folders_header);
         sidebar.append(&folders_scroll);
         sidebar.append(&status_label);
 
@@ -436,6 +458,9 @@ impl AppController {
             load_more_btn,
             lightbox: Rc::new(RefCell::new(None)),
             selected_folder: Rc::new(Cell::new(None)),
+            all_media_collapsed: Rc::new(Cell::new(true)),
+            expanded_folders: Rc::new(RefCell::new(HashSet::new())),
+            folders_toggle_all_btn: folders_toggle_all_btn.clone(),
             media_filter: Rc::new(Cell::new(MediaFilter::All)),
             sort_field: Rc::new(Cell::new(SortField::Date)),
             base_sort_field: Rc::new(Cell::new(SortField::Date)),
@@ -504,6 +529,37 @@ impl AppController {
         );
         root_overlay.add_overlay(lb.widget());
         *ctrl.lightbox.borrow_mut() = Some(lb);
+
+        // Wire All Media minimize/maximize chevron toggle.
+        {
+            let collapsed_flag = Rc::clone(&ctrl.all_media_collapsed);
+            let sub_ref = type_sub_box.clone();
+            all_chevron_btn.connect_clicked(move |btn| {
+                let next = !collapsed_flag.get();
+                collapsed_flag.set(next);
+                sub_ref.set_visible(!next);
+                btn.set_label(if next { "▸" } else { "▾" });
+            });
+        }
+
+        // Wire FOLDERS overall Collapse / Expand All button.
+        {
+            let c_all = ctrl.clone();
+            folders_toggle_all_btn.connect_clicked(move |_| {
+                let folders = c_all.db.borrow().list_folders().unwrap_or_default();
+                let mut set = c_all.expanded_folders.borrow_mut();
+                let any_collapsed = folders.iter().any(|f| !set.contains(&f.id));
+                if any_collapsed {
+                    for f in &folders {
+                        set.insert(f.id);
+                    }
+                } else {
+                    set.clear();
+                }
+                drop(set);
+                c_all.refresh_folders();
+            });
+        }
 
         ctrl.apply_theme(initial_theme);
         ctrl.setup_grid_factory(&factory);
@@ -889,6 +945,12 @@ impl AppController {
                 }
                 glib::Propagation::Proceed
             });
+            let c_rel = self.clone();
+            key_ctrl.connect_key_released(move |_, key, _, _| {
+                if let Some(ref lb) = *c_rel.lightbox.borrow() {
+                    lb.handle_key_release(key);
+                }
+            });
             self.window.add_controller(key_ctrl);
         }
 
@@ -1003,10 +1065,31 @@ impl AppController {
         let cur_filter = self.media_filter.get();
         self.refresh_filter_styles();
 
+        // Update overall Collapse/Expand All button label.
+        {
+            let exp_set = self.expanded_folders.borrow();
+            let all_expanded = !folders.is_empty() && folders.iter().all(|f| exp_set.contains(&f.id));
+            self.folders_toggle_all_btn
+                .set_label(if all_expanded { "▾" } else { "▸" });
+            self.folders_toggle_all_btn
+                .set_tooltip_text(Some(if all_expanded {
+                    "Collapse all folders"
+                } else {
+                    "Expand all folders"
+                }));
+        }
+
         for folder in folders {
             let folder_group = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
 
             let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+            let fid = folder.id;
+            let is_expanded = self.expanded_folders.borrow().contains(&fid);
+
+            let chevron_btn = gtk4::Button::with_label(if is_expanded { "▾" } else { "▸" });
+            chevron_btn.add_css_class("folder-chevron-btn");
+            chevron_btn.set_tooltip_text(Some("Collapse / expand Images & Videos"));
+
             let btn = gtk4::Button::new();
             btn.add_css_class("folder-row");
             btn.set_hexpand(true);
@@ -1029,7 +1112,6 @@ impl AppController {
             inner.append(&cnt_lbl);
             btn.set_child(Some(&inner));
 
-            let fid = folder.id;
             let c_sel = self.clone();
             btn.connect_clicked(move |_| {
                 c_sel.selected_folder.set(Some(fid));
@@ -1044,6 +1126,7 @@ impl AppController {
             let c_rm = self.clone();
             rm_btn.connect_clicked(move |_| {
                 let _ = c_rm.db.borrow().remove_folder(fid);
+                c_rm.expanded_folders.borrow_mut().remove(&fid);
                 if c_rm.selected_folder.get() == Some(fid) {
                     c_rm.selected_folder.set(None);
                     c_rm.media_filter.set(MediaFilter::All);
@@ -1052,6 +1135,7 @@ impl AppController {
                 c_rm.reload_media_from_db();
             });
 
+            row.append(&chevron_btn);
             row.append(&btn);
             row.append(&rm_btn);
             folder_group.append(&row);
@@ -1059,6 +1143,22 @@ impl AppController {
             // Per-folder Images / Videos (including GIFs) sub-section.
             let sub_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
             sub_box.add_css_class("sidebar-subsection");
+            sub_box.set_visible(is_expanded);
+
+            {
+                let c_tog = self.clone();
+                chevron_btn.connect_clicked(move |_| {
+                    {
+                        let mut set = c_tog.expanded_folders.borrow_mut();
+                        if set.contains(&fid) {
+                            set.remove(&fid);
+                        } else {
+                            set.insert(fid);
+                        }
+                    }
+                    c_tog.refresh_folders();
+                });
+            }
 
             let (img_btn, img_cnt) = make_sidebar_filter_row("Images", true);
             img_cnt.set_text(&folder.image_count.to_string());

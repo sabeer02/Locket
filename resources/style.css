@@ -175,6 +175,19 @@ window.theme-light button.sidebar-mini-btn:hover {
     color: #111827;
 }
 
+window.theme-light button.folder-remove-btn {
+    color: #6b7280;
+}
+
+window.theme-light button.folder-chevron-btn {
+    color: #4b5563;
+}
+
+window.theme-light button.folder-chevron-btn:hover {
+    color: #111827;
+    background-color: #e5e7eb;
+}
+
 window.theme-light button.explorer-expand-bar {
     background-image: none;
     background-color: #e5e7eb;
@@ -412,6 +425,19 @@ window.theme-dark button.sidebar-mini-btn:hover {
     color: #ffffff;
 }
 
+window.theme-dark button.folder-remove-btn {
+    color: #9ca3af;
+}
+
+window.theme-dark button.folder-chevron-btn {
+    color: #b8bcc6;
+}
+
+window.theme-dark button.folder-chevron-btn:hover {
+    color: #ffffff;
+    background-color: #252831;
+}
+
 window.theme-dark button.explorer-expand-bar {
     background-image: none;
     background-color: #22252e;
@@ -536,6 +562,32 @@ button.folder-remove-btn {
     padding: 0;
     border-radius: 5px;
     opacity: 0.55;
+}
+
+button.folder-chevron-btn {
+    background-image: none;
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+    min-width: 18px;
+    min-height: 22px;
+    padding: 0;
+    border-radius: 5px;
+    font-size: 11px;
+    opacity: 0.65;
+}
+
+button.folder-chevron-btn:hover {
+    opacity: 1.0;
+    background-color: rgba(148, 163, 184, 0.18);
+}
+
+.zoom-minimap-box {
+    background-color: rgba(14, 16, 22, 0.88);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: 8px;
+    padding: 3px;
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.45);
 }
 
 button.folder-remove-btn:hover {

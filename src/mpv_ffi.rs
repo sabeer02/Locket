@@ -370,6 +370,15 @@ impl MpvPlayer {
         self.get_flag_prop("pause").unwrap_or(false)
     }
 
+    pub fn eof_reached(&self) -> bool {
+        self.get_flag_prop("eof-reached").unwrap_or(false)
+    }
+
+    pub fn restart(&self) {
+        self.seek_absolute(0.0);
+        self.set_pause(false);
+    }
+
     pub fn toggle_pause(&self) -> bool {
         let next = !self.is_paused();
         self.set_pause(next);

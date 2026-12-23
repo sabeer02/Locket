@@ -216,11 +216,23 @@ impl VideoPlayerWidget {
         }
     }
 
-    pub fn playback_state(&self) -> (f64, f64, bool) {
+    pub fn restart(&self) {
         if let Some(ref mpv) = *self.player.borrow() {
-            (mpv.time_pos(), mpv.duration(), mpv.is_paused())
+            mpv.restart();
+            self.gl_area.queue_render();
+        }
+    }
+
+    pub fn playback_state(&self) -> (f64, f64, bool, bool) {
+        if let Some(ref mpv) = *self.player.borrow() {
+            (
+                mpv.time_pos(),
+                mpv.duration(),
+                mpv.is_paused(),
+                mpv.eof_reached(),
+            )
         } else {
-            (0.0, 0.0, true)
+            (0.0, 0.0, true, false)
         }
     }
 }

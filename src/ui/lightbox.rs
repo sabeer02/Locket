@@ -10,12 +10,17 @@ use gtk4::prelude::*;
 use image::RgbaImage;
 
 use crate::model::{format_duration, format_size, MediaItem, MediaKind};
+use crate::thumbs::default_thumb_path;
 use crate::ui::video_player::{ScaleMode, VideoPlayerWidget};
 
 const SPEED_STEPS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
 const MAX_ZOOM: f64 = 8.0;
 const ZOOM_STEP_FACTOR: f64 = 1.25;
 const MIN_DRAG_PX: f64 = 16.0;
+const FOCUS_AUTOHIDE_MS: u64 = 1500;
+const MINIMAP_AUTOHIDE_MS: u64 = 2200;
+const MINIMAP_MAX_W: f64 = 152.0;
+const MINIMAP_MAX_H: f64 = 104.0;
 
 pub struct LightboxCallbacks {
     pub on_hearts_changed: Rc<dyn Fn(i64, i64)>,
@@ -32,10 +37,13 @@ struct ImageDecodeResult {
 #[derive(Clone, Copy, Default)]
 struct DragSelection {
     active: bool,
+    panning: bool,
     start_x: f64,
     start_y: f64,
     cur_x: f64,
     cur_y: f64,
+    start_cx: f64,
+    start_cy: f64,
 }
 
 #[derive(Clone)]
@@ -54,6 +62,10 @@ pub struct LightboxView {
 
     // Chrome & controls
     top_chrome_bar: gtk4::Box,
+    stage_top_left: gtk4::Box,
+    stage_top_right: gtk4::Box,
+    minimap_revealer: gtk4::Revealer,
+    minimap_canvas: gtk4::DrawingArea,
     close_btn: gtk4::Button,
     focus_btn: gtk4::Button,
     scale_mode_btn: gtk4::Button,
@@ -83,6 +95,7 @@ pub struct LightboxView {
     seek_hud_right: gtk4::Label,
 
     // Heart pill (with hover collapsible decrement/reset)
+    heart_pill_box: gtk4::Box,
     heart_main_btn: gtk4::Button,
     heart_revealer: gtk4::Revealer,
 
@@ -102,6 +115,12 @@ pub struct LightboxView {
     current_speed: Rc<Cell<f64>>,
     updating_slider: Rc<Cell<bool>>,
     updating_caption: Rc<Cell<bool>>,
+    video_ended: Rc<Cell<bool>>,
+    focus_chrome_visible: Rc<Cell<bool>>,
+    space_held: Rc<Cell<bool>>,
+    alt_held: Rc<Cell<bool>>,
+    last_focus_activity: Rc<Cell<Instant>>,
+    last_zoom_activity: Rc<Cell<Instant>>,
     last_scroll_nav: Rc<Cell<Instant>>,
     last_video_poll: Rc<Cell<Instant>>,
 
@@ -115,6 +134,7 @@ pub struct LightboxView {
     drag_sel: Rc<Cell<DragSelection>>,
     current_image_raw: Rc<RefCell<Option<RgbaImage>>>,
     current_image_transformed: Rc<RefCell<Option<RgbaImage>>>,
+    minimap_thumb: Rc<RefCell<Option<gdk::Texture>>>,
 
     image_gen: Rc<Cell<u64>>,
     pending_image: Arc<Mutex<Option<ImageDecodeResult>>>,
@@ -271,6 +291,26 @@ impl LightboxView {
         stage_top_left.append(&transform_box);
         stage_top_left.append(&zoom_box);
         stage_overlay.add_overlay(&stage_top_left);
+
+        // Auto-hiding mini zoom preview panel (positioned neatly below top-left transform/zoom pills).
+        let minimap_revealer = gtk4::Revealer::new();
+        minimap_revealer.set_transition_type(gtk4::RevealerTransitionType::Crossfade);
+        minimap_revealer.set_transition_duration(180);
+        minimap_revealer.set_reveal_child(false);
+        minimap_revealer.set_halign(gtk4::Align::Start);
+        minimap_revealer.set_valign(gtk4::Align::Start);
+        minimap_revealer.set_margin_top(58);
+        minimap_revealer.set_margin_start(12);
+        minimap_revealer.set_can_target(false);
+
+        let minimap_frame = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        minimap_frame.add_css_class("zoom-minimap-box");
+        let minimap_canvas = gtk4::DrawingArea::new();
+        minimap_canvas.set_content_width(MINIMAP_MAX_W as i32);
+        minimap_canvas.set_content_height(MINIMAP_MAX_H as i32);
+        minimap_frame.append(&minimap_canvas);
+        minimap_revealer.set_child(Some(&minimap_frame));
+        stage_overlay.add_overlay(&minimap_revealer);
 
         // Top-right inside stage: Scale mode pill (Focus Mode) + Focus Mode button.
         let stage_top_right = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
@@ -491,6 +531,101 @@ impl LightboxView {
             });
         }
 
+        let zoom_level = Rc::new(Cell::new(1.0f64));
+        let pan_cx = Rc::new(Cell::new(0.5f64));
+        let pan_cy = Rc::new(Cell::new(0.5f64));
+        let minimap_thumb: Rc<RefCell<Option<gdk::Texture>>> = Rc::new(RefCell::new(None));
+
+        // Draw mini zoom preview panel showing exact zoomed viewport rectangle.
+        {
+            let z_ref = Rc::clone(&zoom_level);
+            let cx_ref = Rc::clone(&pan_cx);
+            let cy_ref = Rc::clone(&pan_cy);
+            let thumb_ref = Rc::clone(&minimap_thumb);
+            minimap_canvas.set_draw_func(move |_area, cr, w, h| {
+                let fw = w as f64;
+                let fh = h as f64;
+                if fw <= 2.0 || fh <= 2.0 {
+                    return;
+                }
+
+                // Compute fitted inner box matching the image thumbnail aspect ratio (or full frame for video).
+                let (bx, by, bw, bh) = if let Some(ref tex) = *thumb_ref.borrow() {
+                    let iw = tex.width().max(1) as f64;
+                    let ih = tex.height().max(1) as f64;
+                    let aspect = iw / ih;
+                    let box_aspect = fw / fh;
+                    if aspect > box_aspect {
+                        let bh = fw / aspect;
+                        (0.0, (fh - bh) * 0.5, fw, bh)
+                    } else {
+                        let bw = fh * aspect;
+                        ((fw - bw) * 0.5, 0.0, bw, fh)
+                    }
+                } else {
+                    (2.0, 2.0, fw - 4.0, fh - 4.0)
+                };
+
+                // Draw subtle dark background
+                cr.set_source_rgba(0.06, 0.07, 0.09, 0.90);
+                cr.rectangle(0.0, 0.0, fw, fh);
+                let _ = cr.fill();
+
+                if let Some(ref tex) = *thumb_ref.borrow() {
+                    // GdkTexture::download outputs BGRA premultiplied on little-endian,
+                    // which matches Cairo ARGB32 directly (no R/B swap needed).
+                    let iw = tex.width() as usize;
+                    let ih = tex.height() as usize;
+                    let mut buf = vec![0u8; iw * ih * 4];
+                    tex.download(&mut buf, iw * 4);
+                    if let Ok(surf) = gtk4::cairo::ImageSurface::create_for_data(
+                        buf,
+                        gtk4::cairo::Format::ARgb32,
+                        iw as i32,
+                        ih as i32,
+                        (iw * 4) as i32,
+                    ) {
+                        let _ = cr.save();
+                        cr.translate(bx, by);
+                        cr.scale(bw / (iw as f64), bh / (ih as f64));
+                        let _ = cr.set_source_surface(&surf, 0.0, 0.0);
+                        let _ = cr.paint();
+                        let _ = cr.restore();
+                    }
+                } else {
+                    // Subtle grid inside minimap for video/GIF zoom orientation
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.08);
+                    cr.rectangle(bx, by, bw, bh);
+                    let _ = cr.stroke();
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.06);
+                    cr.move_to(bx + bw * 0.5, by);
+                    cr.line_to(bx + bw * 0.5, by + bh);
+                    cr.move_to(bx, by + bh * 0.5);
+                    cr.line_to(bx + bw, by + bh * 0.5);
+                    let _ = cr.stroke();
+                }
+
+                // Draw bright viewport indicator showing exactly where the user is zoomed in
+                let z = z_ref.get().max(1.0);
+                let vw = (bw / z).clamp(4.0, bw);
+                let vh = (bh / z).clamp(4.0, bh);
+                let vx = (bx + cx_ref.get() * bw - vw * 0.5).clamp(bx, bx + bw - vw);
+                let vy = (by + cy_ref.get() * bh - vh * 0.5).clamp(by, by + bh - vh);
+
+                cr.set_source_rgba(0.0, 0.0, 0.0, 0.45);
+                cr.rectangle(bx, by, bw, bh);
+                cr.rectangle(vx, vy, vw, vh);
+                cr.set_fill_rule(gtk4::cairo::FillRule::EvenOdd);
+                let _ = cr.fill();
+
+                cr.set_fill_rule(gtk4::cairo::FillRule::Winding);
+                cr.set_line_width(1.75);
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.96);
+                cr.rectangle(vx, vy, vw, vh);
+                let _ = cr.stroke();
+            });
+        }
+
         let view = Self {
             root,
             window,
@@ -502,6 +637,10 @@ impl LightboxView {
             image_orig_picture,
             video_player,
             top_chrome_bar,
+            stage_top_left,
+            stage_top_right,
+            minimap_revealer,
+            minimap_canvas,
             close_btn,
             focus_btn,
             scale_mode_btn,
@@ -525,6 +664,7 @@ impl LightboxView {
             mute_btn,
             seek_hud_left,
             seek_hud_right,
+            heart_pill_box: heart_pill_box.clone(),
             heart_main_btn,
             heart_revealer,
             caption_revealer,
@@ -540,17 +680,24 @@ impl LightboxView {
             current_speed: Rc::new(Cell::new(1.0)),
             updating_slider: Rc::new(Cell::new(false)),
             updating_caption: Rc::new(Cell::new(false)),
+            video_ended: Rc::new(Cell::new(false)),
+            focus_chrome_visible: Rc::new(Cell::new(true)),
+            space_held: Rc::new(Cell::new(false)),
+            alt_held: Rc::new(Cell::new(false)),
+            last_focus_activity: Rc::new(Cell::new(Instant::now())),
+            last_zoom_activity: Rc::new(Cell::new(Instant::now() - Duration::from_secs(10))),
             last_scroll_nav: Rc::new(Cell::new(Instant::now() - Duration::from_secs(1))),
             last_video_poll: Rc::new(Cell::new(Instant::now() - Duration::from_secs(1))),
             rotation_deg: Rc::new(Cell::new(0)),
             flip_h: Rc::new(Cell::new(false)),
             flip_v: Rc::new(Cell::new(false)),
-            zoom_level: Rc::new(Cell::new(1.0)),
-            pan_cx: Rc::new(Cell::new(0.5)),
-            pan_cy: Rc::new(Cell::new(0.5)),
+            zoom_level,
+            pan_cx,
+            pan_cy,
             drag_sel,
             current_image_raw: Rc::new(RefCell::new(None)),
             current_image_transformed: Rc::new(RefCell::new(None)),
+            minimap_thumb,
             image_gen: Rc::new(Cell::new(0)),
             pending_image: Arc::new(Mutex::new(None)),
             callbacks,
@@ -596,6 +743,8 @@ impl LightboxView {
         self.video_player.stop();
         self.current_image_raw.borrow_mut().take();
         self.current_image_transformed.borrow_mut().take();
+        self.minimap_thumb.borrow_mut().take();
+        self.minimap_revealer.set_reveal_child(false);
         self.image_fit_picture.set_paintable(gdk::Paintable::NONE);
         self.image_orig_picture.set_paintable(gdk::Paintable::NONE);
         self.is_open.set(false);
@@ -656,6 +805,14 @@ impl LightboxView {
         false
     }
 
+    pub fn handle_key_release(&self, key: gdk::Key) {
+        match key {
+            gdk::Key::space => self.space_held.set(false),
+            gdk::Key::Alt_L | gdk::Key::Alt_R => self.alt_held.set(false),
+            _ => {}
+        }
+    }
+
     pub fn handle_key(&self, key: gdk::Key, mods: gdk::ModifierType) -> bool {
         if !self.is_open.get() {
             return false;
@@ -665,6 +822,12 @@ impl LightboxView {
                 self.close_btn.grab_focus();
                 return true;
             }
+            return false;
+        }
+
+        self.notify_focus_activity();
+        if key == gdk::Key::Alt_L || key == gdk::Key::Alt_R {
+            self.alt_held.set(true);
             return false;
         }
 
@@ -686,10 +849,19 @@ impl LightboxView {
                 true
             }
             gdk::Key::space => {
+                self.space_held.set(true);
+                // When zoomed in, let Space act as pan modifier without pausing on drag.
+                if self.zoom_level.get() > 1.02 {
+                    return true;
+                }
                 if self.current_kind() == Some(MediaKind::Video) {
-                    let paused = self.video_player.toggle_pause();
-                    self.play_pause_btn
-                        .set_label(if paused { "▶" } else { "⏸" });
+                    if self.video_ended.get() {
+                        self.restart_video();
+                    } else {
+                        let paused = self.video_player.toggle_pause();
+                        self.play_pause_btn
+                            .set_label(if paused { "▶" } else { "⏸" });
+                    }
                     return true;
                 }
                 false
@@ -735,6 +907,47 @@ impl LightboxView {
         items.get(self.current_index.get()).map(|i| i.kind)
     }
 
+    fn notify_focus_activity(&self) {
+        self.last_focus_activity.set(Instant::now());
+        if self.focus_mode.get() && !self.focus_chrome_visible.get() {
+            self.set_focus_chrome_visible(true);
+        }
+    }
+
+    fn set_focus_chrome_visible(&self, visible: bool) {
+        self.focus_chrome_visible.set(visible);
+        let total = self.items.borrow().len();
+        self.stage_top_left.set_visible(visible);
+        self.stage_top_right.set_visible(visible);
+        self.prev_btn.set_visible(visible && total > 1);
+        self.next_btn.set_visible(visible && total > 1);
+        self.heart_pill_box.set_visible(visible);
+        if self.current_kind() == Some(MediaKind::Video) {
+            self.video_bar.set_visible(visible);
+        }
+        if !visible {
+            self.minimap_revealer.set_reveal_child(false);
+        }
+    }
+
+    fn notify_zoom_activity(&self) {
+        if self.zoom_level.get() > 1.02 {
+            self.last_zoom_activity.set(Instant::now());
+            self.minimap_revealer.set_reveal_child(true);
+            self.minimap_canvas.queue_draw();
+        } else {
+            self.minimap_revealer.set_reveal_child(false);
+        }
+    }
+
+    fn restart_video(&self) {
+        self.video_ended.set(false);
+        self.video_player.restart();
+        self.play_pause_btn.set_label("⏸");
+        self.play_pause_btn
+            .set_tooltip_text(Some("Play / Pause (Space)"));
+    }
+
     fn reset_transforms_and_zoom(&self) {
         self.rotation_deg.set(0);
         self.flip_h.set(false);
@@ -746,6 +959,7 @@ impl LightboxView {
         self.pan_cy.set(0.5);
         self.drag_sel.set(DragSelection::default());
         self.selection_canvas.queue_draw();
+        self.minimap_revealer.set_reveal_child(false);
         self.update_zoom_label();
     }
 
@@ -781,6 +995,7 @@ impl LightboxView {
         self.pan_cy.set(clamped_cy);
         self.update_zoom_label();
         self.render_zoomed_media();
+        self.notify_zoom_activity();
     }
 
     /// Maps a user-drawn drag rectangle in stage widget coordinates into normalized media
@@ -894,7 +1109,25 @@ impl LightboxView {
                         .as_ref()
                         .map(|raw| transform_rgba_image(raw, rot, fh, fv))
                 };
+                if let Some(ref full) = transformed {
+                    let mini = image::imageops::thumbnail(
+                        full,
+                        MINIMAP_MAX_W as u32,
+                        MINIMAP_MAX_H as u32,
+                    );
+                    let (mw, mh) = mini.dimensions();
+                    let bytes = glib::Bytes::from(mini.as_raw());
+                    let tex = gdk::MemoryTexture::new(
+                        mw as i32,
+                        mh as i32,
+                        gdk::MemoryFormat::R8g8b8a8,
+                        &bytes,
+                        (mw as usize) * 4,
+                    );
+                    *self.minimap_thumb.borrow_mut() = Some(tex.upcast::<gdk::Texture>());
+                }
                 *self.current_image_transformed.borrow_mut() = transformed;
+                self.minimap_canvas.queue_draw();
                 self.render_zoomed_media();
             }
             None => {}
@@ -987,6 +1220,8 @@ impl LightboxView {
             self.focus_btn.set_label("✕");
             self.focus_btn
                 .set_tooltip_text(Some("Exit Focus Mode (Esc / F)"));
+            self.last_focus_activity.set(Instant::now());
+            self.set_focus_chrome_visible(true);
             if let Some(parent) = self.stage_overlay.parent().and_downcast::<gtk4::Box>() {
                 parent.set_margin_top(0);
                 parent.set_margin_bottom(0);
@@ -1003,6 +1238,7 @@ impl LightboxView {
             self.focus_btn.set_label("⛶");
             self.focus_btn
                 .set_tooltip_text(Some("Focus Mode — Fullscreen (F)"));
+            self.set_focus_chrome_visible(true);
             self.set_scale_mode(ScaleMode::Fit);
             if let Some(parent) = self.stage_overlay.parent().and_downcast::<gtk4::Box>() {
                 parent.set_margin_top(20);
@@ -1103,8 +1339,11 @@ impl LightboxView {
             MediaKind::Gif => {
                 self.current_image_raw.borrow_mut().take();
                 self.current_image_transformed.borrow_mut().take();
+                load_cached_thumb_into_minimap(&self.minimap_thumb, &item.path, item.modified_ts);
+                self.minimap_canvas.queue_draw();
                 self.image_fit_picture.set_paintable(gdk::Paintable::NONE);
                 self.image_orig_picture.set_paintable(gdk::Paintable::NONE);
+                self.video_ended.set(false);
                 self.video_bar.set_visible(false);
                 self.media_stack.set_visible_child_name("video");
                 self.video_player.set_scale_mode(self.scale_mode.get());
@@ -1113,12 +1352,17 @@ impl LightboxView {
             MediaKind::Video => {
                 self.current_image_raw.borrow_mut().take();
                 self.current_image_transformed.borrow_mut().take();
+                load_cached_thumb_into_minimap(&self.minimap_thumb, &item.path, item.modified_ts);
+                self.minimap_canvas.queue_draw();
                 self.image_fit_picture.set_paintable(gdk::Paintable::NONE);
                 self.image_orig_picture.set_paintable(gdk::Paintable::NONE);
+                self.video_ended.set(false);
                 self.video_bar.set_visible(true);
                 self.speed_revealer.set_reveal_child(false);
                 self.apply_speed(1.0);
                 self.play_pause_btn.set_label("⏸");
+                self.play_pause_btn
+                    .set_tooltip_text(Some("Play / Pause (Space)"));
                 self.mute_btn.set_label("🔊");
                 self.time_label.set_text("0:00 / 0:00");
                 self.updating_slider.set(true);
@@ -1268,23 +1512,63 @@ impl LightboxView {
                 .connect_clicked(move |_| v.zoom_by(ZOOM_STEP_FACTOR));
         }
 
-        // Left-click & drag on media -> draw selection box & zoom directly into that region!
+        // Fullscreen Focus Mode mouse-activity tracker (auto-hides floating panels after 2.5s idle).
+        // Ignore sub-3px / spurious redraw motion events so the timer actually completes!
+        {
+            let motion = gtk4::EventControllerMotion::new();
+            let last_pos = Rc::new(Cell::new((-1000.0f64, -1000.0f64)));
+            let v_m = self.clone();
+            motion.connect_motion(move |_, x, y| {
+                let (lx, ly) = last_pos.get();
+                if (x - lx).hypot(y - ly) < 3.0 {
+                    return;
+                }
+                last_pos.set((x, y));
+                v_m.notify_focus_activity();
+                if v_m.zoom_level.get() > 1.02 && v_m.drag_sel.get().panning {
+                    v_m.notify_zoom_activity();
+                }
+            });
+            self.stage_overlay.add_controller(motion);
+        }
+
+        // Drag on media:
+        //  - Alt+LeftDrag or Space+LeftDrag (when zoomed): pan around the zoomed media!
+        //  - Plain LeftDrag: draw selection marquee box & zoom directly into that region!
         {
             let drag = gtk4::GestureDrag::new();
             drag.set_button(1);
             let v_begin = self.clone();
-            drag.connect_drag_begin(move |_, x, y| {
+            drag.connect_drag_begin(move |gesture, x, y| {
+                v_begin.notify_focus_activity();
+                let mods = gesture.current_event_state();
+                let is_pan_mod = v_begin.space_held.get()
+                    || v_begin.alt_held.get()
+                    || mods.contains(gdk::ModifierType::ALT_MASK);
+                let should_pan = is_pan_mod && v_begin.zoom_level.get() > 1.02;
                 v_begin.drag_sel.set(DragSelection {
                     active: false,
+                    panning: should_pan,
                     start_x: x,
                     start_y: y,
                     cur_x: x,
                     cur_y: y,
+                    start_cx: v_begin.pan_cx.get(),
+                    start_cy: v_begin.pan_cy.get(),
                 });
             });
             let v_upd = self.clone();
             drag.connect_drag_update(move |_, ox, oy| {
                 let mut sel = v_upd.drag_sel.get();
+                if sel.panning {
+                    let stage_w = v_upd.media_stack.width().max(1) as f64;
+                    let stage_h = v_upd.media_stack.height().max(1) as f64;
+                    let z = v_upd.zoom_level.get().max(1.0);
+                    let dcx = -ox / (stage_w * z);
+                    let dcy = -oy / (stage_h * z);
+                    v_upd.set_zoom_pan(z, sel.start_cx + dcx, sel.start_cy + dcy);
+                    return;
+                }
                 sel.cur_x = sel.start_x + ox;
                 sel.cur_y = sel.start_y + oy;
                 if ox.abs() >= MIN_DRAG_PX || oy.abs() >= MIN_DRAG_PX {
@@ -1300,6 +1584,9 @@ impl LightboxView {
                 let sel = v_end.drag_sel.get();
                 v_end.drag_sel.set(DragSelection::default());
                 v_end.selection_canvas.queue_draw();
+                if sel.panning {
+                    return;
+                }
                 if sel.active {
                     let end_x = sel.start_x + ox;
                     let end_y = sel.start_y + oy;
@@ -1307,6 +1594,31 @@ impl LightboxView {
                 }
             });
             self.media_stack.add_controller(drag);
+        }
+
+        // Middle-click & drag also pans smoothly when zoomed.
+        {
+            let mid_drag = gtk4::GestureDrag::new();
+            mid_drag.set_button(2);
+            let start_pos = Rc::new(Cell::new((0.5f64, 0.5f64)));
+            let v_b = self.clone();
+            let sp_b = Rc::clone(&start_pos);
+            mid_drag.connect_drag_begin(move |_, _, _| {
+                sp_b.set((v_b.pan_cx.get(), v_b.pan_cy.get()));
+            });
+            let v_u = self.clone();
+            let sp_u = Rc::clone(&start_pos);
+            mid_drag.connect_drag_update(move |_, ox, oy| {
+                let z = v_u.zoom_level.get();
+                if z <= 1.02 {
+                    return;
+                }
+                let stage_w = v_u.media_stack.width().max(1) as f64;
+                let stage_h = v_u.media_stack.height().max(1) as f64;
+                let (scx, scy) = sp_u.get();
+                v_u.set_zoom_pan(z, scx - ox / (stage_w * z), scy - oy / (stage_h * z));
+            });
+            self.media_stack.add_controller(mid_drag);
         }
 
         // Focus Mode button.
@@ -1422,10 +1734,14 @@ impl LightboxView {
             self.video_player.widget().add_controller(click);
         }
 
-        // Video Play / Pause.
+        // Video Play / Pause / Replay (when video has ended).
         {
             let v = self.clone();
             self.play_pause_btn.connect_clicked(move |btn| {
+                if v.video_ended.get() {
+                    v.restart_video();
+                    return;
+                }
                 let paused = v.video_player.toggle_pause();
                 btn.set_label(if paused { "▶" } else { "⏸" });
             });
@@ -1554,13 +1870,42 @@ impl LightboxView {
                     }
                 }
 
+                let now = Instant::now();
+
+                // Auto-hide floating panels in fullscreen Focus Mode after 2.5s of inactivity.
+                if v.focus_mode.get()
+                    && v.focus_chrome_visible.get()
+                    && now.duration_since(v.last_focus_activity.get())
+                        >= Duration::from_millis(FOCUS_AUTOHIDE_MS)
+                {
+                    v.set_focus_chrome_visible(false);
+                }
+
+                // Auto-hide mini zoom preview panel after 2.2s of no zoom/pan activity.
+                if v.minimap_revealer.reveals_child()
+                    && !v.drag_sel.get().panning
+                    && now.duration_since(v.last_zoom_activity.get())
+                        >= Duration::from_millis(MINIMAP_AUTOHIDE_MS)
+                {
+                    v.minimap_revealer.set_reveal_child(false);
+                }
+
                 if v.current_kind() == Some(MediaKind::Video) {
-                    let now = Instant::now();
                     if now.duration_since(v.last_video_poll.get()) >= Duration::from_millis(250) {
                         v.last_video_poll.set(now);
-                        let (pos, dur, paused) = v.video_player.playback_state();
-                        v.play_pause_btn
-                            .set_label(if paused { "▶" } else { "⏸" });
+                        let (pos, dur, paused, eof) = v.video_player.playback_state();
+                        let ended = eof || (dur > 0.5 && pos >= dur - 0.15 && paused);
+                        v.video_ended.set(ended);
+                        if ended {
+                            v.play_pause_btn.set_label("↺");
+                            v.play_pause_btn
+                                .set_tooltip_text(Some("Replay video (Space)"));
+                        } else {
+                            v.play_pause_btn
+                                .set_label(if paused { "▶" } else { "⏸" });
+                            v.play_pause_btn
+                                .set_tooltip_text(Some("Play / Pause (Space)"));
+                        }
                         if dur > 0.0 {
                             v.time_label.set_text(&format!(
                                 "{} / {}",
@@ -1579,6 +1924,21 @@ impl LightboxView {
             });
         }
     }
+}
+
+fn load_cached_thumb_into_minimap(
+    slot: &Rc<RefCell<Option<gdk::Texture>>>,
+    path: &str,
+    modified_ts: i64,
+) {
+    let thumb_path = default_thumb_path(path, modified_ts);
+    if thumb_path.exists() {
+        if let Ok(tex) = gdk::Texture::from_filename(&thumb_path) {
+            *slot.borrow_mut() = Some(tex);
+            return;
+        }
+    }
+    slot.borrow_mut().take();
 }
 
 fn format_speed(sp: f64) -> String {
