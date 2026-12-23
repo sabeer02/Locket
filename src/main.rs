@@ -1,0 +1,157 @@
+mod db;
+mod model;
+mod mpv_ffi;
+mod scanner;
+mod search;
+mod thumbs;
+mod ui;
+
+use gtk4::gdk;
+use gtk4::prelude::*;
+
+const APP_ID: &str = "io.local.Locket";
+const STYLE_CSS: &str = include_str!("../resources/style.css");
+
+fn main() {
+    let app = gtk4::Application::builder()
+        .application_id(APP_ID)
+        .build();
+
+    app.connect_startup(|_| {
+        // Ensure C numeric locale before any libmpv call.
+        unsafe {
+            libc::setlocale(libc::LC_NUMERIC, c"C".as_ptr());
+        }
+
+        let provider = gtk4::CssProvider::new();
+        provider.load_from_string(STYLE_CSS);
+        if let Some(display) = gdk::Display::default() {
+            gtk4::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+            let icon_theme = gtk4::IconTheme::for_display(&display);
+            if let Some(data_dir) = dirs::data_local_dir() {
+                icon_theme.add_search_path(data_dir.join("icons"));
+            }
+        }
+        gtk4::Window::set_default_icon_name(APP_ID);
+    });
+
+    app.connect_activate(|app| {
+        if let Some(win) = app.active_window() {
+            win.present();
+            return;
+        }
+        let window = ui::window::AppController::build(app);
+        window.present();
+    });
+
+    app.run();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use crate::db::Database;
+    use crate::model::{MediaFilter, MediaKind, SearchScope, SortField, ThemeMode};
+    use crate::scanner::sync_folders_in_db;
+    use crate::search::fuzzy_filter_indices;
+
+    #[test]
+    fn media_filter_treats_gifs_as_videos() {
+        assert!(MediaFilter::All.matches(MediaKind::Image));
+        assert!(MediaFilter::All.matches(MediaKind::Gif));
+        assert!(MediaFilter::All.matches(MediaKind::Video));
+
+        assert!(MediaFilter::Images.matches(MediaKind::Image));
+        assert!(!MediaFilter::Images.matches(MediaKind::Gif));
+        assert!(!MediaFilter::Images.matches(MediaKind::Video));
+
+        assert!(!MediaFilter::Videos.matches(MediaKind::Image));
+        assert!(MediaFilter::Videos.matches(MediaKind::Gif));
+        assert!(MediaFilter::Videos.matches(MediaKind::Video));
+    }
+
+    #[test]
+    fn end_to_end_library_sync_sort_hearts_caption_and_fuzzy_search() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "media_viewer_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let dir_a = tmp_root.join("vacation");
+        let dir_b = tmp_root.join("clips/nested");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        // Create tiny test files of different sizes and types.
+        std::fs::write(dir_a.join("sunset_beach.jpg"), vec![1u8; 400]).unwrap();
+        std::fs::write(dir_a.join("dog_blanket.png"), vec![2u8; 1200]).unwrap();
+        std::fs::write(dir_b.join("funny_cat.gif"), vec![3u8; 200]).unwrap();
+        std::fs::write(dir_b.join("roadtrip_4k.mp4"), vec![4u8; 5000]).unwrap();
+        std::fs::write(dir_a.join("notes.txt"), b"ignored").unwrap();
+
+        let db_path: PathBuf = tmp_root.join("test.db");
+        {
+            let db = Database::open(&db_path).unwrap();
+            assert_eq!(db.get_theme(), ThemeMode::Light);
+            db.set_theme(ThemeMode::Dark).unwrap();
+            assert_eq!(db.get_theme(), ThemeMode::Dark);
+
+            db.add_folder(&dir_a).unwrap();
+            db.add_folder(&tmp_root.join("clips")).unwrap();
+        }
+
+        let stats = sync_folders_in_db(&db_path, None).unwrap();
+        assert_eq!(stats.added, 4);
+        assert_eq!(stats.removed, 0);
+
+        let db = Database::open(&db_path).unwrap();
+        let items = db.list_media(None, SortField::Size, true).unwrap();
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].file_name, "roadtrip_4k.mp4"); // largest
+
+        // Hearts clamping & sorting by hearts.
+        let dog = items.iter().find(|i| i.file_name == "dog_blanket.png").unwrap();
+        let sunset = items.iter().find(|i| i.file_name == "sunset_beach.jpg").unwrap();
+        assert_eq!(db.set_hearts(dog.id, 5).unwrap(), 5);
+        assert_eq!(db.set_hearts(sunset.id, -3).unwrap(), 0); // clamped >= 0
+        db.set_caption(sunset.id, "Golden hour in Norway fjord").unwrap();
+
+        let by_hearts = db.list_media(None, SortField::Hearts, true).unwrap();
+        assert_eq!(by_hearts[0].file_name, "dog_blanket.png");
+        assert_eq!(by_hearts[0].hearts, 5);
+
+        // Fuzzy search: caption-only vs filename-only.
+        let cap_hits = fuzzy_filter_indices(&by_hearts, "norwy fjrd", SearchScope::Caption);
+        assert_eq!(cap_hits.len(), 1);
+        assert_eq!(by_hearts[cap_hits[0]].file_name, "sunset_beach.jpg");
+
+        let name_hits = fuzzy_filter_indices(&by_hearts, "norwy fjrd", SearchScope::Name);
+        assert!(name_hits.is_empty());
+
+        let name_hits2 = fuzzy_filter_indices(&by_hearts, "rdtrp", SearchScope::Name);
+        assert_eq!(name_hits2.len(), 1);
+        assert_eq!(by_hearts[name_hits2[0]].file_name, "roadtrip_4k.mp4");
+
+        // Re-sync after deleting one file preserves existing hearts & captions!
+        std::fs::remove_file(dir_b.join("funny_cat.gif")).unwrap();
+        let stats2 = sync_folders_in_db(&db_path, None).unwrap();
+        assert_eq!(stats2.removed, 1);
+
+        let after_resync = db.list_media(None, SortField::Hearts, true).unwrap();
+        assert_eq!(after_resync.len(), 3);
+        assert_eq!(after_resync[0].hearts, 5);
+        let sunset_after = after_resync
+            .iter()
+            .find(|i| i.file_name == "sunset_beach.jpg")
+            .unwrap();
+        assert_eq!(sunset_after.caption, "Golden hour in Norway fjord");
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+}
+
