@@ -10,9 +10,11 @@
 
 ## Demo
 
-<video src="locket_ad_6s_1.mp4" controls muted loop autoplay width="100%"></video>
+<p align="center">
+  <img src="resources/locket_demo.gif" alt="Locket Demo" width="100%" />
+</p>
 
-> If your viewer does not render inline video, [watch `locket_ad_6s_1.mp4` directly](locket_ad_6s_1.mp4).
+> Watch the full 1080p60 video: [`locket_ad_6s_1.mp4`](locket_ad_6s_1.mp4).
 
 ## Highlights
 
