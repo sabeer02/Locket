@@ -21,6 +21,9 @@ pub const MPV_FORMAT_FLAG: c_int = 3;
 pub const MPV_FORMAT_INT64: c_int = 4;
 pub const MPV_FORMAT_DOUBLE: c_int = 5;
 
+pub const MPV_EVENT_NONE: c_int = 0;
+pub const MPV_EVENT_COMMAND_REPLY: c_int = 5;
+
 pub const MPV_RENDER_PARAM_INVALID: c_int = 0;
 pub const MPV_RENDER_PARAM_API_TYPE: c_int = 1;
 pub const MPV_RENDER_PARAM_OPENGL_INIT_PARAMS: c_int = 2;
@@ -31,6 +34,14 @@ pub const MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME: c_int = 12;
 pub const MPV_RENDER_UPDATE_FRAME: u64 = 1 << 0;
 
 pub const GL_FRAMEBUFFER_BINDING: u32 = 0x8CA6;
+
+#[repr(C)]
+pub struct mpv_event {
+    pub event_id: c_int,
+    pub error: c_int,
+    pub reply_userdata: u64,
+    pub data: *mut c_void,
+}
 
 #[repr(C)]
 pub struct mpv_render_param {
@@ -69,6 +80,7 @@ extern "C" {
         reply_userdata: u64,
         args: *const *const c_char,
     ) -> c_int;
+    fn mpv_wait_event(ctx: *mut mpv_handle, timeout: c_double) -> *mut mpv_event;
     fn mpv_set_property(
         ctx: *mut mpv_handle,
         name: *const c_char,
@@ -348,14 +360,81 @@ impl MpvPlayer {
         }
     }
 
-    pub fn load_file(&self, path: &str, loop_inf: bool, muted: bool) {
+    /// Loads a file, replacing the current one. `subtitle` is an optional external
+    /// subtitle file that belongs to this file only.
+    pub fn load_file(
+        &self,
+        path: &str,
+        loop_inf: bool,
+        muted: bool,
+        subtitle: Option<&str>,
+        subtitles_visible: bool,
+    ) {
         self.set_transform(0, false, false);
         self.set_zoom_pan(1.0, 0.5, 0.5);
         self.set_string_prop("loop-file", if loop_inf { "inf" } else { "no" });
         self.set_flag_prop("mute", muted);
         self.set_flag_prop("pause", false);
         self.set_double_prop("speed", 1.0);
+        // Reset track choice and external files so subtitles never leak into the next video.
+        // `append` takes the path verbatim, so ':' in file names is safe.
+        self.set_string_prop("sid", "auto");
+        self.set_subtitles_visible(subtitles_visible);
+        self.command(&["change-list", "sub-files", "clr", ""]);
+        if let Some(sub) = subtitle {
+            self.command(&["change-list", "sub-files", "append", sub]);
+        }
         self.command(&["loadfile", path, "replace"]);
+    }
+
+    /// Adds and selects a subtitle file for the current video. The outcome arrives later
+    /// from `drain_command_replies` under the same non-zero `token`.
+    pub fn add_subtitle(&self, path: &str, token: u64) -> bool {
+        self.command_with_reply(&["sub-add", path, "select"], token)
+    }
+
+    /// Deselects the subtitle until the next load. Unlike `sub-remove`, this also holds
+    /// when the video is still loading.
+    pub fn remove_subtitle(&self) {
+        self.set_string_prop("sid", "no");
+    }
+
+    pub fn set_subtitles_visible(&self, visible: bool) {
+        self.set_flag_prop("sub-visibility", visible);
+    }
+
+    /// True when any subtitle track (picked, sidecar or embedded) is selected.
+    pub fn has_subtitle(&self) -> bool {
+        self.get_int_prop("sid").is_some_and(|id| id > 0)
+    }
+
+    /// Vertical subtitle position in percent (100 = bottom of the video area).
+    pub fn set_subtitle_position(&self, percent: f64) {
+        self.set_double_prop("sub-pos", percent);
+    }
+
+    /// Empties mpv's event queue and returns `(token, succeeded)` for tracked commands.
+    /// Must run regularly: mpv rejects new async commands once the queue is full.
+    pub fn drain_command_replies(&self) -> Vec<(u64, bool)> {
+        let mut replies = Vec::new();
+        loop {
+            // SAFETY: a zero timeout never blocks, and the returned pointer stays valid
+            // until the next mpv_wait_event call on this handle.
+            let (id, error, token) = unsafe {
+                let ev = mpv_wait_event(self.handle, 0.0);
+                if ev.is_null() {
+                    break;
+                }
+                ((*ev).event_id, (*ev).error, (*ev).reply_userdata)
+            };
+            if id == MPV_EVENT_NONE {
+                break;
+            }
+            if id == MPV_EVENT_COMMAND_REPLY && token != 0 {
+                replies.push((token, error >= 0));
+            }
+        }
+        replies
     }
 
     pub fn stop(&self) {
@@ -459,18 +538,20 @@ impl MpvPlayer {
     }
 
     fn command(&self, args: &[&str]) {
+        self.command_with_reply(args, 0);
+    }
+
+    fn command_with_reply(&self, args: &[&str], token: u64) -> bool {
         let cstrings: Vec<CString> = args
             .iter()
             .filter_map(|s| CString::new(*s).ok())
             .collect();
         if cstrings.len() != args.len() {
-            return;
+            return false;
         }
         let mut ptrs: Vec<*const c_char> = cstrings.iter().map(|c| c.as_ptr()).collect();
         ptrs.push(ptr::null());
-        unsafe {
-            let _ = mpv_command_async(self.handle, 0, ptrs.as_ptr());
-        }
+        unsafe { mpv_command_async(self.handle, token, ptrs.as_ptr()) >= 0 }
     }
 
     fn set_string_prop(&self, name: &str, value: &str) {
@@ -511,6 +592,20 @@ impl MpvPlayer {
         } else {
             None
         }
+    }
+
+    fn get_int_prop(&self, name: &str) -> Option<i64> {
+        let cn = CString::new(name).ok()?;
+        let mut v: i64 = 0;
+        let rc = unsafe {
+            mpv_get_property(
+                self.handle,
+                cn.as_ptr(),
+                MPV_FORMAT_INT64,
+                (&mut v as *mut i64) as *mut c_void,
+            )
+        };
+        (rc >= 0).then_some(v)
     }
 
     fn set_double_prop(&self, name: &str, value: f64) {

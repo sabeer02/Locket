@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, Result};
 
-use crate::model::{FolderRecord, MediaItem, MediaKind, SortField, ThemeMode};
+use crate::model::{FolderRecord, MediaItem, MediaKind, SortField, SubtitlePref, ThemeMode};
 
 pub struct Database {
     conn: Connection,
@@ -67,6 +67,12 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_media_hearts ON media_items(hearts DESC, modified_ts DESC);
             CREATE INDEX IF NOT EXISTS idx_media_date ON media_items(modified_ts DESC);
             CREATE INDEX IF NOT EXISTS idx_media_size ON media_items(size_bytes DESC);
+
+            CREATE TABLE IF NOT EXISTS video_subtitles (
+                media_id INTEGER PRIMARY KEY REFERENCES media_items(id) ON DELETE CASCADE,
+                path TEXT,
+                visible INTEGER NOT NULL DEFAULT 1
+            );
 
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
@@ -237,6 +243,33 @@ impl Database {
         self.conn.execute(
             "UPDATE media_items SET caption = ?1 WHERE id = ?2",
             params![caption, item_id],
+        )?;
+        Ok(())
+    }
+
+    /// Returns the remembered subtitle choice, or the default when none was saved.
+    pub fn get_subtitle(&self, item_id: i64) -> SubtitlePref {
+        self.conn
+            .query_row(
+                "SELECT path, visible FROM video_subtitles WHERE media_id = ?1",
+                params![item_id],
+                |row| {
+                    Ok(SubtitlePref {
+                        path: row.get(0)?,
+                        visible: row.get(1)?,
+                    })
+                },
+            )
+            .unwrap_or_default()
+    }
+
+    pub fn set_subtitle(&self, item_id: i64, pref: &SubtitlePref) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO video_subtitles (media_id, path, visible) VALUES (?1, ?2, ?3)
+             ON CONFLICT(media_id) DO UPDATE SET
+                path = excluded.path,
+                visible = excluded.visible",
+            params![item_id, pref.path, pref.visible],
         )?;
         Ok(())
     }

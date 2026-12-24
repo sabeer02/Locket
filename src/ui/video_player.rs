@@ -16,10 +16,31 @@ pub enum ScaleMode {
 }
 
 #[derive(Clone)]
+struct LoadRequest {
+    path: String,
+    loop_inf: bool,
+    muted: bool,
+    subtitle: Option<String>,
+    subtitles_visible: bool,
+}
+
+impl LoadRequest {
+    fn apply(&self, mpv: &MpvPlayer) {
+        mpv.load_file(
+            &self.path,
+            self.loop_inf,
+            self.muted,
+            self.subtitle.as_deref(),
+            self.subtitles_visible,
+        );
+    }
+}
+
+#[derive(Clone)]
 pub struct VideoPlayerWidget {
     gl_area: gtk4::GLArea,
     player: Rc<RefCell<Option<MpvPlayer>>>,
-    pending_load: Rc<RefCell<Option<(String, bool, bool)>>>,
+    pending_load: Rc<RefCell<Option<LoadRequest>>>,
     pending_scale: Rc<RefCell<ScaleMode>>,
 }
 
@@ -33,7 +54,7 @@ impl VideoPlayerWidget {
         gl_area.set_has_stencil_buffer(false);
 
         let player: Rc<RefCell<Option<MpvPlayer>>> = Rc::new(RefCell::new(None));
-        let pending_load: Rc<RefCell<Option<(String, bool, bool)>>> = Rc::new(RefCell::new(None));
+        let pending_load: Rc<RefCell<Option<LoadRequest>>> = Rc::new(RefCell::new(None));
         let pending_scale = Rc::new(RefCell::new(ScaleMode::Fit));
         let frame_dirty = Arc::new(AtomicBool::new(false));
 
@@ -81,9 +102,8 @@ impl VideoPlayerWidget {
                             }
 
                             apply_scale(&mpv, *pending_scale_cl.borrow());
-                            if let Some((path, loop_inf, muted)) = pending_load_cl.borrow_mut().take()
-                            {
-                                mpv.load_file(&path, loop_inf, muted);
+                            if let Some(req) = pending_load_cl.borrow_mut().take() {
+                                req.apply(&mpv);
                             }
                             *slot = Some(mpv);
                         }
@@ -133,22 +153,75 @@ impl VideoPlayerWidget {
         &self.gl_area
     }
 
-    pub fn load_video(&self, path: &str) {
-        self.load_internal(path, false, false);
+    pub fn load_video(&self, path: &str, subtitle: Option<&str>, subtitles_visible: bool) {
+        self.load_internal(LoadRequest {
+            path: path.to_string(),
+            loop_inf: false,
+            muted: false,
+            subtitle: subtitle.map(str::to_string),
+            subtitles_visible,
+        });
     }
 
     pub fn load_gif(&self, path: &str) {
-        self.load_internal(path, true, true);
+        self.load_internal(LoadRequest {
+            path: path.to_string(),
+            loop_inf: true,
+            muted: true,
+            subtitle: None,
+            subtitles_visible: false,
+        });
     }
 
-    fn load_internal(&self, path: &str, loop_inf: bool, muted: bool) {
+    fn load_internal(&self, req: LoadRequest) {
         if let Some(ref mpv) = *self.player.borrow() {
-            mpv.load_file(path, loop_inf, muted);
+            req.apply(mpv);
             apply_scale(mpv, *self.pending_scale.borrow());
             self.gl_area.queue_render();
         } else {
-            *self.pending_load.borrow_mut() = Some((path.to_string(), loop_inf, muted));
+            *self.pending_load.borrow_mut() = Some(req);
         }
+    }
+
+    /// Starts loading a subtitle file; see `MpvPlayer::add_subtitle`.
+    pub fn add_subtitle(&self, path: &str, token: u64) -> bool {
+        self.player
+            .borrow()
+            .as_ref()
+            .is_some_and(|mpv| mpv.add_subtitle(path, token))
+    }
+
+    pub fn remove_subtitle(&self) {
+        if let Some(ref mpv) = *self.player.borrow() {
+            mpv.remove_subtitle();
+        }
+    }
+
+    pub fn set_subtitles_visible(&self, visible: bool) {
+        if let Some(ref mpv) = *self.player.borrow() {
+            mpv.set_subtitles_visible(visible);
+        }
+    }
+
+    pub fn has_subtitle(&self) -> bool {
+        self.player
+            .borrow()
+            .as_ref()
+            .is_some_and(|mpv| mpv.has_subtitle())
+    }
+
+    pub fn set_subtitle_position(&self, percent: f64) {
+        if let Some(ref mpv) = *self.player.borrow() {
+            mpv.set_subtitle_position(percent);
+        }
+    }
+
+    pub fn drain_command_replies(&self) -> Vec<(u64, bool)> {
+        self.player
+            .borrow()
+            .as_ref()
+            .map(|mpv| mpv.drain_command_replies())
+            .unwrap_or_default()
     }
 
     pub fn stop(&self) {

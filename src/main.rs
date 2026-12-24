@@ -56,7 +56,7 @@ mod tests {
     use std::path::PathBuf;
 
     use crate::db::Database;
-    use crate::model::{MediaFilter, MediaKind, SearchScope, SortField, ThemeMode};
+    use crate::model::{MediaFilter, MediaKind, SearchScope, SortField, SubtitlePref, ThemeMode};
     use crate::scanner::sync_folders_in_db;
     use crate::search::fuzzy_filter_indices;
 
@@ -73,6 +73,57 @@ mod tests {
         assert!(!MediaFilter::Videos.matches(MediaKind::Image));
         assert!(MediaFilter::Videos.matches(MediaKind::Gif));
         assert!(MediaFilter::Videos.matches(MediaKind::Video));
+    }
+
+    #[test]
+    fn subtitles_save_replace_remove_and_clean_up() {
+        let root = std::env::temp_dir().join(format!("locket_subs_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let videos = root.join("videos");
+        std::fs::create_dir_all(&videos).unwrap();
+        std::fs::write(videos.join("a.mp4"), b"a").unwrap();
+        std::fs::write(videos.join("b.mp4"), b"b").unwrap();
+        let db_path = root.join("test.db");
+
+        let folder_id = Database::open(&db_path).unwrap().add_folder(&videos).unwrap();
+        sync_folders_in_db(&db_path, None).unwrap();
+
+        // Simulate a library created before subtitles existed.
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .execute_batch("DROP TABLE video_subtitles")
+            .unwrap();
+        let db = Database::open(&db_path).unwrap();
+        let items = db.list_media(None, SortField::Date, true).unwrap();
+        assert_eq!(items.len(), 2);
+        let (a, b) = (items[0].id, items[1].id);
+        assert_eq!(db.get_subtitle(a), SubtitlePref::default());
+
+        let first = SubtitlePref {
+            path: Some("/subs/my film: één.srt".into()),
+            visible: true,
+        };
+        db.set_subtitle(a, &first).unwrap();
+        assert_eq!(db.get_subtitle(a), first);
+        assert_eq!(db.get_subtitle(b), SubtitlePref::default());
+
+        let second = SubtitlePref {
+            path: Some("/subs/other.vtt".into()),
+            visible: false,
+        };
+        db.set_subtitle(a, &second).unwrap();
+        sync_folders_in_db(&db_path, None).unwrap();
+        assert_eq!(db.get_subtitle(a), second);
+
+        db.set_subtitle(a, &SubtitlePref::default()).unwrap();
+        assert_eq!(db.get_subtitle(a).path, None);
+
+        // Removing the folder removes its subtitle links too.
+        db.set_subtitle(b, &second).unwrap();
+        db.remove_folder(folder_id).unwrap();
+        assert_eq!(db.get_subtitle(b), SubtitlePref::default());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
