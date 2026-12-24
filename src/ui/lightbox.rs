@@ -57,6 +57,7 @@ pub struct LightboxView {
     media_stack: gtk4::Stack,
     selection_canvas: gtk4::DrawingArea,
     image_fit_picture: gtk4::Picture,
+    image_orig_scroll: gtk4::ScrolledWindow,
     image_orig_picture: gtk4::Picture,
     video_player: VideoPlayerWidget,
 
@@ -131,6 +132,7 @@ pub struct LightboxView {
     zoom_level: Rc<Cell<f64>>,
     pan_cx: Rc<Cell<f64>>,
     pan_cy: Rc<Cell<f64>>,
+    minimap_view_frac: Rc<Cell<(f64, f64)>>,
     drag_sel: Rc<Cell<DragSelection>>,
     current_image_raw: Rc<RefCell<Option<RgbaImage>>>,
     current_image_transformed: Rc<RefCell<Option<RgbaImage>>>,
@@ -534,11 +536,12 @@ impl LightboxView {
         let zoom_level = Rc::new(Cell::new(1.0f64));
         let pan_cx = Rc::new(Cell::new(0.5f64));
         let pan_cy = Rc::new(Cell::new(0.5f64));
+        let minimap_view_frac = Rc::new(Cell::new((1.0f64, 1.0f64)));
         let minimap_thumb: Rc<RefCell<Option<gdk::Texture>>> = Rc::new(RefCell::new(None));
 
         // Draw mini zoom preview panel showing exact zoomed viewport rectangle.
         {
-            let z_ref = Rc::clone(&zoom_level);
+            let vf_ref = Rc::clone(&minimap_view_frac);
             let cx_ref = Rc::clone(&pan_cx);
             let cy_ref = Rc::clone(&pan_cy);
             let thumb_ref = Rc::clone(&minimap_thumb);
@@ -605,10 +608,10 @@ impl LightboxView {
                     let _ = cr.stroke();
                 }
 
-                // Draw bright viewport indicator showing exactly where the user is zoomed in
-                let z = z_ref.get().max(1.0);
-                let vw = (bw / z).clamp(4.0, bw);
-                let vh = (bh / z).clamp(4.0, bh);
+                // Draw bright viewport indicator showing exact visible fraction on screen
+                let (fw_frac, fh_frac) = vf_ref.get();
+                let vw = (bw * fw_frac).clamp(4.0, bw);
+                let vh = (bh * fh_frac).clamp(4.0, bh);
                 let vx = (bx + cx_ref.get() * bw - vw * 0.5).clamp(bx, bx + bw - vw);
                 let vy = (by + cy_ref.get() * bh - vh * 0.5).clamp(by, by + bh - vh);
 
@@ -634,6 +637,7 @@ impl LightboxView {
             media_stack,
             selection_canvas,
             image_fit_picture,
+            image_orig_scroll,
             image_orig_picture,
             video_player,
             top_chrome_bar,
@@ -694,6 +698,7 @@ impl LightboxView {
             zoom_level,
             pan_cx,
             pan_cy,
+            minimap_view_frac,
             drag_sel,
             current_image_raw: Rc::new(RefCell::new(None)),
             current_image_transformed: Rc::new(RefCell::new(None)),
@@ -850,8 +855,8 @@ impl LightboxView {
             }
             gdk::Key::space => {
                 self.space_held.set(true);
-                // When zoomed in, let Space act as pan modifier without pausing on drag.
-                if self.zoom_level.get() > 1.02 {
+                // When zoomed in or viewing an overflowing Original 1:1 image, let Space act as pan modifier.
+                if self.can_pan() {
                     return true;
                 }
                 if self.current_kind() == Some(MediaKind::Video) {
@@ -930,8 +935,26 @@ impl LightboxView {
         }
     }
 
-    fn notify_zoom_activity(&self) {
+    fn can_pan(&self) -> bool {
         if self.zoom_level.get() > 1.02 {
+            return true;
+        }
+        self.is_orig_scrollable()
+    }
+
+    fn is_orig_scrollable(&self) -> bool {
+        if self.current_kind() != Some(MediaKind::Image)
+            || self.scale_mode.get() != ScaleMode::Original
+        {
+            return false;
+        }
+        let hadj = self.image_orig_scroll.hadjustment();
+        let vadj = self.image_orig_scroll.vadjustment();
+        (hadj.upper() > hadj.page_size() + 1.0) || (vadj.upper() > vadj.page_size() + 1.0)
+    }
+
+    fn notify_zoom_activity(&self) {
+        if self.can_pan() {
             self.last_zoom_activity.set(Instant::now());
             self.minimap_revealer.set_reveal_child(true);
             self.minimap_canvas.queue_draw();
@@ -984,22 +1007,88 @@ impl LightboxView {
 
     fn set_zoom_pan(&self, zoom: f64, cx: f64, cy: f64) {
         let z = zoom.clamp(1.0, MAX_ZOOM);
+        let (vis_w_frac, vis_h_frac) = self.compute_visible_fracs(z);
         let (clamped_cx, clamped_cy) = if z <= 1.01 {
             (0.5, 0.5)
         } else {
-            let half = 0.5 / z;
-            (cx.clamp(half, 1.0 - half), cy.clamp(half, 1.0 - half))
+            let hx = vis_w_frac * 0.5;
+            let hy = vis_h_frac * 0.5;
+            (cx.clamp(hx, 1.0 - hx), cy.clamp(hy, 1.0 - hy))
         };
         self.zoom_level.set(z);
         self.pan_cx.set(clamped_cx);
         self.pan_cy.set(clamped_cy);
+        self.minimap_view_frac.set((vis_w_frac, vis_h_frac));
         self.update_zoom_label();
         self.render_zoomed_media();
         self.notify_zoom_activity();
     }
 
-    /// Maps a user-drawn drag rectangle in stage widget coordinates into normalized media
-    /// coordinates (accounting for current zoom/pan and aspect-ratio letterboxing) and zooms there.
+    /// Computes what fraction (0..1, 0..1) of the media's width and height is visible on stage at zoom `z`.
+    fn compute_visible_fracs(&self, z: f64) -> (f64, f64) {
+        if z <= 1.01 {
+            return (1.0, 1.0);
+        }
+        if self.current_kind() == Some(MediaKind::Image) {
+            let stage_w = self.media_stack.width().max(1) as f64;
+            let stage_h = self.media_stack.height().max(1) as f64;
+            if let Some(ref img) = *self.current_image_transformed.borrow() {
+                let (iw, ih) = img.dimensions();
+                let iw = iw.max(1) as f64;
+                let ih = ih.max(1) as f64;
+                let fit_scale = (stage_w / iw).min(stage_h / ih);
+                let scale = fit_scale * z;
+                let fw = ((stage_w / scale) / iw).clamp(0.01, 1.0);
+                let fh = ((stage_h / scale) / ih).clamp(0.01, 1.0);
+                return (fw, fh);
+            }
+        }
+        let inv = (1.0 / z).clamp(0.01, 1.0);
+        (inv, inv)
+    }
+
+    fn drag_delta_to_norm(&self, ox: f64, oy: f64) -> (f64, f64) {
+        let stage_w = self.media_stack.width().max(1) as f64;
+        let stage_h = self.media_stack.height().max(1) as f64;
+        let z = self.zoom_level.get().max(1.0);
+        if self.current_kind() == Some(MediaKind::Image) {
+            if let Some(ref img) = *self.current_image_transformed.borrow() {
+                let (iw, ih) = img.dimensions();
+                let iw = iw.max(1) as f64;
+                let ih = ih.max(1) as f64;
+                let fit_scale = (stage_w / iw).min(stage_h / ih);
+                let scale = fit_scale * z;
+                return (-ox / (iw * scale), -oy / (ih * scale));
+            }
+        }
+        (-ox / (stage_w * z), -oy / (stage_h * z))
+    }
+
+    fn pan_orig_scroll(&self, target_x: f64, target_y: f64) {
+        let hadj = self.image_orig_scroll.hadjustment();
+        let vadj = self.image_orig_scroll.vadjustment();
+        let max_x = (hadj.upper() - hadj.page_size()).max(0.0);
+        let max_y = (vadj.upper() - vadj.page_size()).max(0.0);
+        let nx = target_x.clamp(0.0, max_x);
+        let ny = target_y.clamp(0.0, max_y);
+        hadj.set_value(nx);
+        vadj.set_value(ny);
+
+        let upper_x = hadj.upper().max(1.0);
+        let upper_y = vadj.upper().max(1.0);
+        let fw = (hadj.page_size() / upper_x).clamp(0.02, 1.0);
+        let fh = (vadj.page_size() / upper_y).clamp(0.02, 1.0);
+        let cx = ((nx + hadj.page_size() * 0.5) / upper_x).clamp(0.0, 1.0);
+        let cy = ((ny + vadj.page_size() * 0.5) / upper_y).clamp(0.0, 1.0);
+        self.pan_cx.set(cx);
+        self.pan_cy.set(cy);
+        self.minimap_view_frac.set((fw, fh));
+        self.notify_zoom_activity();
+    }
+
+    /// Maps a user-drawn drag rectangle in stage widget coordinates into exact media
+    /// coordinates (handling Portrait, Landscape, Original 1:1 scroll offsets, and nested zooms)
+    /// and zooms so the drawn region fills the stage cleanly.
     fn zoom_to_stage_rect(&self, x1: f64, y1: f64, x2: f64, y2: f64) {
         let stage_w = self.media_stack.width() as f64;
         let stage_h = self.media_stack.height() as f64;
@@ -1017,50 +1106,91 @@ impl LightboxView {
             return;
         }
 
-        let cur_z = self.zoom_level.get();
-        let cur_cx = self.pan_cx.get();
-        let cur_cy = self.pan_cy.get();
+        if self.current_kind() == Some(MediaKind::Image) {
+            let dims = self
+                .current_image_transformed
+                .borrow()
+                .as_ref()
+                .map(|i| i.dimensions());
+            let Some((iw_u, ih_u)) = dims else {
+                return;
+            };
+            let iw = iw_u.max(1) as f64;
+            let ih = ih_u.max(1) as f64;
+            let fit_scale = (stage_w / iw).min(stage_h / ih);
 
-        // Compute the visible content box inside the stage (handles letterboxed images accurately).
-        let (disp_x, disp_y, disp_w, disp_h) = match self.current_kind() {
-            Some(MediaKind::Image) => {
-                if let Some(ref img) = *self.current_image_transformed.borrow() {
-                    let (iw, ih) = img.dimensions();
-                    let img_aspect = (iw as f64) / (ih.max(1) as f64);
-                    let stage_aspect = stage_w / stage_h;
-                    if img_aspect > stage_aspect {
-                        let dh = stage_w / img_aspect;
-                        (0.0, (stage_h - dh) * 0.5, stage_w, dh)
-                    } else {
-                        let dw = stage_h * img_aspect;
-                        ((stage_w - dw) * 0.5, 0.0, dw, stage_h)
-                    }
+            // Map screen rectangle (rx..rx2, ry..ry2) -> exact image pixel coordinates.
+            let (ix1, iy1, ix2, iy2) = if self.scale_mode.get() == ScaleMode::Original {
+                let hadj = self.image_orig_scroll.hadjustment();
+                let vadj = self.image_orig_scroll.vadjustment();
+                let ox = if iw > stage_w {
+                    hadj.value()
                 } else {
-                    (0.0, 0.0, stage_w, stage_h)
-                }
+                    -(stage_w - iw) * 0.5
+                };
+                let oy = if ih > stage_h {
+                    vadj.value()
+                } else {
+                    -(stage_h - ih) * 0.5
+                };
+                (
+                    (ox + rx).clamp(0.0, iw),
+                    (oy + ry).clamp(0.0, ih),
+                    (ox + rx2).clamp(0.0, iw),
+                    (oy + ry2).clamp(0.0, ih),
+                )
+            } else {
+                let cur_z = self.zoom_level.get().max(1.0);
+                let (vis_w_frac, vis_h_frac) = self.compute_visible_fracs(cur_z);
+                let crop_w = (iw * vis_w_frac).clamp(1.0, iw);
+                let crop_h = (ih * vis_h_frac).clamp(1.0, ih);
+                let crop_x0 = (self.pan_cx.get() * iw - crop_w * 0.5).clamp(0.0, iw - crop_w);
+                let crop_y0 = (self.pan_cy.get() * ih - crop_h * 0.5).clamp(0.0, ih - crop_h);
+
+                // How `image_fit_picture` displays the current crop inside (stage_w, stage_h).
+                let disp_scale = if self.scale_mode.get() == ScaleMode::Fill && cur_z <= 1.01 {
+                    (stage_w / crop_w).max(stage_h / crop_h)
+                } else {
+                    (stage_w / crop_w).min(stage_h / crop_h)
+                };
+                let disp_w = crop_w * disp_scale;
+                let disp_h = crop_h * disp_scale;
+                let disp_x = (stage_w - disp_w) * 0.5;
+                let disp_y = (stage_h - disp_h) * 0.5;
+
+                (
+                    (crop_x0 + (rx - disp_x) / disp_scale).clamp(0.0, iw),
+                    (crop_y0 + (ry - disp_y) / disp_scale).clamp(0.0, ih),
+                    (crop_x0 + (rx2 - disp_x) / disp_scale).clamp(0.0, iw),
+                    (crop_y0 + (ry2 - disp_y) / disp_scale).clamp(0.0, ih),
+                )
+            };
+
+            let sel_w = (ix2 - ix1).max(8.0);
+            let sel_h = (iy2 - iy1).max(8.0);
+            let new_cx = ((ix1 + ix2) * 0.5 / iw).clamp(0.0, 1.0);
+            let new_cy = ((iy1 + iy2) * 0.5 / ih).clamp(0.0, 1.0);
+
+            // Pick zoom so the selected pixel box fills the stage cleanly without cropping!
+            let target_scale = (stage_w / sel_w).min(stage_h / sel_h);
+            let new_z = (target_scale / fit_scale).clamp(1.05, MAX_ZOOM);
+
+            if self.scale_mode.get() != ScaleMode::Fit {
+                self.set_scale_mode(ScaleMode::Fit);
             }
-            _ => (0.0, 0.0, stage_w, stage_h),
-        };
-
-        // Normalized center of drawn box within the currently visible media slice [0..1].
-        let sel_cx_vis = (((rx + rw * 0.5) - disp_x) / disp_w).clamp(0.0, 1.0);
-        let sel_cy_vis = (((ry + rh * 0.5) - disp_y) / disp_h).clamp(0.0, 1.0);
-
-        // Compose with current visible window [cur_cx - 0.5/cur_z .. cur_cx + 0.5/cur_z].
-        let vis_span = 1.0 / cur_z;
-        let new_cx = (cur_cx - vis_span * 0.5) + sel_cx_vis * vis_span;
-        let new_cy = (cur_cy - vis_span * 0.5) + sel_cy_vis * vis_span;
-
-        let zoom_mult = (disp_w / rw).min(disp_h / rh).max(1.1);
-        let new_z = (cur_z * zoom_mult).clamp(1.0, MAX_ZOOM);
-
-        // Ensure image is on Fit view when region-zooming.
-        if self.current_kind() == Some(MediaKind::Image)
-            && self.scale_mode.get() == ScaleMode::Original
-        {
-            self.set_scale_mode(ScaleMode::Fit);
+            self.set_zoom_pan(new_z, new_cx, new_cy);
+            return;
         }
 
+        // Video / GIF drag-to-zoom (stage-normalized).
+        let cur_z = self.zoom_level.get().max(1.0);
+        let vis_span = 1.0 / cur_z;
+        let sel_cx_vis = ((rx + rw * 0.5) / stage_w).clamp(0.0, 1.0);
+        let sel_cy_vis = ((ry + rh * 0.5) / stage_h).clamp(0.0, 1.0);
+        let new_cx = (self.pan_cx.get() - vis_span * 0.5) + sel_cx_vis * vis_span;
+        let new_cy = (self.pan_cy.get() - vis_span * 0.5) + sel_cy_vis * vis_span;
+        let zoom_mult = (stage_w / rw).min(stage_h / rh).max(1.1);
+        let new_z = (cur_z * zoom_mult).clamp(1.0, MAX_ZOOM);
         self.set_zoom_pan(new_z, new_cx, new_cy);
     }
 
@@ -1152,8 +1282,9 @@ impl LightboxView {
                     self.present_rgba_image(full, true);
                 } else {
                     let (w, h) = full.dimensions();
-                    let crop_w = ((w as f64) / z).round().clamp(16.0, w as f64) as u32;
-                    let crop_h = ((h as f64) / z).round().clamp(16.0, h as f64) as u32;
+                    let (vis_w_frac, vis_h_frac) = self.compute_visible_fracs(z);
+                    let crop_w = ((w as f64) * vis_w_frac).round().clamp(16.0, w as f64) as u32;
+                    let crop_h = ((h as f64) * vis_h_frac).round().clamp(16.0, h as f64) as u32;
                     let x0 = ((cx * (w as f64)) - (crop_w as f64) * 0.5)
                         .round()
                         .clamp(0.0, (w - crop_w) as f64) as u32;
@@ -1533,7 +1664,7 @@ impl LightboxView {
         }
 
         // Drag on media:
-        //  - Alt+LeftDrag or Space+LeftDrag (when zoomed): pan around the zoomed media!
+        //  - Alt+LeftDrag or Space+LeftDrag (when zoomed OR in overflowing Original 1:1 mode): pan smoothly!
         //  - Plain LeftDrag: draw selection marquee box & zoom directly into that region!
         {
             let drag = gtk4::GestureDrag::new();
@@ -1545,7 +1676,15 @@ impl LightboxView {
                 let is_pan_mod = v_begin.space_held.get()
                     || v_begin.alt_held.get()
                     || mods.contains(gdk::ModifierType::ALT_MASK);
-                let should_pan = is_pan_mod && v_begin.zoom_level.get() > 1.02;
+                let should_pan = is_pan_mod && v_begin.can_pan();
+                let (scx, scy) = if v_begin.is_orig_scrollable() && v_begin.zoom_level.get() <= 1.02 {
+                    (
+                        v_begin.image_orig_scroll.hadjustment().value(),
+                        v_begin.image_orig_scroll.vadjustment().value(),
+                    )
+                } else {
+                    (v_begin.pan_cx.get(), v_begin.pan_cy.get())
+                };
                 v_begin.drag_sel.set(DragSelection {
                     active: false,
                     panning: should_pan,
@@ -1553,19 +1692,20 @@ impl LightboxView {
                     start_y: y,
                     cur_x: x,
                     cur_y: y,
-                    start_cx: v_begin.pan_cx.get(),
-                    start_cy: v_begin.pan_cy.get(),
+                    start_cx: scx,
+                    start_cy: scy,
                 });
             });
             let v_upd = self.clone();
             drag.connect_drag_update(move |_, ox, oy| {
                 let mut sel = v_upd.drag_sel.get();
                 if sel.panning {
-                    let stage_w = v_upd.media_stack.width().max(1) as f64;
-                    let stage_h = v_upd.media_stack.height().max(1) as f64;
+                    if v_upd.is_orig_scrollable() && v_upd.zoom_level.get() <= 1.02 {
+                        v_upd.pan_orig_scroll(sel.start_cx - ox, sel.start_cy - oy);
+                        return;
+                    }
+                    let (dcx, dcy) = v_upd.drag_delta_to_norm(ox, oy);
                     let z = v_upd.zoom_level.get().max(1.0);
-                    let dcx = -ox / (stage_w * z);
-                    let dcy = -oy / (stage_h * z);
                     v_upd.set_zoom_pan(z, sel.start_cx + dcx, sel.start_cy + dcy);
                     return;
                 }
@@ -1596,7 +1736,7 @@ impl LightboxView {
             self.media_stack.add_controller(drag);
         }
 
-        // Middle-click & drag also pans smoothly when zoomed.
+        // Middle-click & drag also pans smoothly when zoomed OR in overflowing Original 1:1 mode.
         {
             let mid_drag = gtk4::GestureDrag::new();
             mid_drag.set_button(2);
@@ -1604,19 +1744,30 @@ impl LightboxView {
             let v_b = self.clone();
             let sp_b = Rc::clone(&start_pos);
             mid_drag.connect_drag_begin(move |_, _, _| {
-                sp_b.set((v_b.pan_cx.get(), v_b.pan_cy.get()));
+                if v_b.is_orig_scrollable() && v_b.zoom_level.get() <= 1.02 {
+                    sp_b.set((
+                        v_b.image_orig_scroll.hadjustment().value(),
+                        v_b.image_orig_scroll.vadjustment().value(),
+                    ));
+                } else {
+                    sp_b.set((v_b.pan_cx.get(), v_b.pan_cy.get()));
+                }
             });
             let v_u = self.clone();
             let sp_u = Rc::clone(&start_pos);
             mid_drag.connect_drag_update(move |_, ox, oy| {
+                if v_u.is_orig_scrollable() && v_u.zoom_level.get() <= 1.02 {
+                    let (sx, sy) = sp_u.get();
+                    v_u.pan_orig_scroll(sx - ox, sy - oy);
+                    return;
+                }
                 let z = v_u.zoom_level.get();
                 if z <= 1.02 {
                     return;
                 }
-                let stage_w = v_u.media_stack.width().max(1) as f64;
-                let stage_h = v_u.media_stack.height().max(1) as f64;
                 let (scx, scy) = sp_u.get();
-                v_u.set_zoom_pan(z, scx - ox / (stage_w * z), scy - oy / (stage_h * z));
+                let (dcx, dcy) = v_u.drag_delta_to_norm(ox, oy);
+                v_u.set_zoom_pan(z, scx + dcx, scy + dcy);
             });
             self.media_stack.add_controller(mid_drag);
         }
