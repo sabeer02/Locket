@@ -512,6 +512,18 @@ impl AppController {
                     let _ = c.db.borrow().set_show_caption(vis);
                 })
             },
+            load_subtitle: {
+                let c = ctrl.clone();
+                Rc::new(move |item_id| c.db.borrow().get_subtitle(item_id))
+            },
+            on_subtitle_changed: {
+                let c = ctrl.clone();
+                Rc::new(move |item_id, pref| {
+                    if let Err(err) = c.db.borrow().set_subtitle(item_id, pref) {
+                        eprintln!("could not save subtitle choice: {err}");
+                    }
+                })
+            },
             on_closed: {
                 let c = ctrl.clone();
                 Rc::new(move || {

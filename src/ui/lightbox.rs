@@ -5,15 +5,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gtk4::gdk;
+use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
 use image::RgbaImage;
 
-use crate::model::{format_duration, format_size, MediaItem, MediaKind};
+use crate::model::{format_duration, format_size, MediaItem, MediaKind, SubtitlePref};
 use crate::thumbs::default_thumb_path;
 use crate::ui::video_player::{ScaleMode, VideoPlayerWidget};
 
 const SPEED_STEPS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+const SUBTITLE_EXTENSIONS: [&str; 4] = ["srt", "vtt", "ass", "ssa"];
+const NOTICE_MS: u64 = 3500;
 const MAX_ZOOM: f64 = 8.0;
 const ZOOM_STEP_FACTOR: f64 = 1.25;
 const MIN_DRAG_PX: f64 = 16.0;
@@ -26,12 +29,21 @@ pub struct LightboxCallbacks {
     pub on_hearts_changed: Rc<dyn Fn(i64, i64)>,
     pub on_caption_changed: Rc<dyn Fn(i64, String)>,
     pub on_caption_visibility_changed: Rc<dyn Fn(bool)>,
+    pub load_subtitle: Rc<dyn Fn(i64) -> SubtitlePref>,
+    pub on_subtitle_changed: Rc<dyn Fn(i64, &SubtitlePref)>,
     pub on_closed: Rc<dyn Fn()>,
 }
 
 struct ImageDecodeResult {
     gen: u64,
     image: RgbaImage,
+}
+
+/// A picked subtitle file that mpv has not confirmed yet.
+struct PendingSubtitle {
+    item_id: i64,
+    path: String,
+    token: u64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -91,6 +103,12 @@ pub struct LightboxView {
     speed_revealer: gtk4::Revealer,
     speed_preset_btns: Rc<Vec<(f64, gtk4::Button)>>,
     mute_btn: gtk4::Button,
+    cc_btn: gtk4::MenuButton,
+    cc_popover: gtk4::Popover,
+    cc_add_btn: gtk4::Button,
+    cc_toggle_btn: gtk4::Button,
+    cc_remove_btn: gtk4::Button,
+    notice_label: gtk4::Label,
     seek_hud_left: gtk4::Label,
     seek_hud_right: gtk4::Label,
 
@@ -123,6 +141,13 @@ pub struct LightboxView {
     last_zoom_activity: Rc<Cell<Instant>>,
     last_scroll_nav: Rc<Cell<Instant>>,
     last_video_poll: Rc<Cell<Instant>>,
+
+    // Subtitles for the current video
+    subtitle: Rc<RefCell<SubtitlePref>>,
+    pending_subtitle: Rc<RefCell<Option<PendingSubtitle>>>,
+    subtitle_token: Rc<Cell<u64>>,
+    subtitle_pos: Rc<Cell<f64>>,
+    notice_gen: Rc<Cell<u64>>,
 
     // Media transform & zoom/pan state (reset per item)
     rotation_deg: Rc<Cell<i32>>,
@@ -368,6 +393,18 @@ impl LightboxView {
         seek_hud_right.set_can_target(false);
         stage_overlay.add_overlay(&seek_hud_right);
 
+        // Short status message (e.g. a subtitle file that could not be opened).
+        let notice_label = gtk4::Label::new(None);
+        notice_label.add_css_class("stage-notice");
+        notice_label.set_halign(gtk4::Align::Center);
+        notice_label.set_valign(gtk4::Align::Start);
+        notice_label.set_margin_top(60);
+        notice_label.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+        notice_label.set_max_width_chars(60);
+        notice_label.set_visible(false);
+        notice_label.set_can_target(false);
+        stage_overlay.add_overlay(&notice_label);
+
         // Bottom-center Video Control Bar (with auto-collapsible hover playback speed!).
         let video_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         video_bar.add_css_class("video-controls-bar");
@@ -427,6 +464,33 @@ impl LightboxView {
         video_bar.append(&seek_scale);
         video_bar.append(&speed_hover_box);
         video_bar.append(&mute_btn);
+
+        // Subtitle (CC) menu.
+        let cc_popover = gtk4::Popover::new();
+        cc_popover.set_has_arrow(false);
+        cc_popover.set_position(gtk4::PositionType::Top);
+        let cc_menu_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        cc_menu_box.set_width_request(170);
+        let cc_add_btn = gtk4::Button::with_label("Add subtitle file…");
+        let cc_toggle_btn = gtk4::Button::with_label("Hide subtitles");
+        let cc_remove_btn = gtk4::Button::with_label("Remove subtitle");
+        for b in [&cc_add_btn, &cc_toggle_btn, &cc_remove_btn] {
+            b.add_css_class("menu-option");
+            if let Some(child) = b.child() {
+                child.set_halign(gtk4::Align::Start);
+            }
+            cc_menu_box.append(b);
+        }
+        cc_popover.set_child(Some(&cc_menu_box));
+
+        let cc_btn = gtk4::MenuButton::builder()
+            .label("CC")
+            .always_show_arrow(false)
+            .popover(&cc_popover)
+            .tooltip_text("Subtitles (S to show / hide)")
+            .build();
+        cc_btn.add_css_class("cc-btn");
+        video_bar.append(&cc_btn);
         stage_overlay.add_overlay(&video_bar);
 
         // Bottom-right Heart Pill with Collapsible Hover Unlike / Reset.
@@ -662,6 +726,12 @@ impl LightboxView {
             speed_revealer,
             speed_preset_btns: Rc::new(speed_preset_btns),
             mute_btn,
+            cc_btn,
+            cc_popover,
+            cc_add_btn,
+            cc_toggle_btn,
+            cc_remove_btn,
+            notice_label,
             seek_hud_left,
             seek_hud_right,
             heart_pill_box: heart_pill_box.clone(),
@@ -688,6 +758,11 @@ impl LightboxView {
             last_zoom_activity: Rc::new(Cell::new(Instant::now() - Duration::from_secs(10))),
             last_scroll_nav: Rc::new(Cell::new(Instant::now() - Duration::from_secs(1))),
             last_video_poll: Rc::new(Cell::new(Instant::now() - Duration::from_secs(1))),
+            subtitle: Rc::new(RefCell::new(SubtitlePref::default())),
+            pending_subtitle: Rc::new(RefCell::new(None)),
+            subtitle_token: Rc::new(Cell::new(0)),
+            subtitle_pos: Rc::new(Cell::new(100.0)),
+            notice_gen: Rc::new(Cell::new(0)),
             rotation_deg: Rc::new(Cell::new(0)),
             flip_h: Rc::new(Cell::new(false)),
             flip_v: Rc::new(Cell::new(false)),
@@ -833,7 +908,9 @@ impl LightboxView {
 
         match key {
             gdk::Key::Escape => {
-                if self.focus_mode.get() {
+                if self.cc_popover.is_visible() {
+                    self.cc_popover.popdown();
+                } else if self.focus_mode.get() {
                     self.set_focus_mode(false);
                 } else {
                     self.close();
@@ -874,6 +951,10 @@ impl LightboxView {
                 self.toggle_caption();
                 true
             }
+            gdk::Key::s | gdk::Key::S if self.current_kind() == Some(MediaKind::Video) => {
+                self.toggle_subtitles();
+                true
+            }
             gdk::Key::h | gdk::Key::H => {
                 self.add_heart();
                 true
@@ -899,6 +980,208 @@ impl LightboxView {
                 true
             }
             _ => false,
+        }
+    }
+
+    fn current_item_id(&self) -> Option<i64> {
+        let items = self.items.borrow();
+        items.get(self.current_index.get()).map(|i| i.id)
+    }
+
+    fn show_notice(&self, text: &str) {
+        let gen = self.notice_gen.get().wrapping_add(1);
+        self.notice_gen.set(gen);
+        self.notice_label.set_text(text);
+        self.notice_label.set_visible(true);
+        let v = self.clone();
+        glib::timeout_add_local_once(Duration::from_millis(NOTICE_MS), move || {
+            if v.notice_gen.get() == gen {
+                v.notice_label.set_visible(false);
+            }
+        });
+    }
+
+    fn hide_notice(&self) {
+        self.notice_gen.set(self.notice_gen.get().wrapping_add(1));
+        self.notice_label.set_visible(false);
+    }
+
+    /// Loads a video together with its remembered subtitle choice.
+    fn load_video_with_subtitle(&self, item: &MediaItem) {
+        let pref = (self.callbacks.load_subtitle)(item.id);
+        let usable = match pref.path.as_deref() {
+            Some(p) if !is_readable_file(Path::new(p)) => {
+                self.show_notice(&format!("Can't open subtitle file: {}", file_label(p)));
+                None
+            }
+            other => other,
+        };
+        self.video_player
+            .load_video(&item.path, usable, pref.visible);
+        *self.subtitle.borrow_mut() = pref;
+        self.refresh_subtitle_ui();
+    }
+
+    fn choose_subtitle(&self) {
+        let (item_id, video_path) = {
+            let items = self.items.borrow();
+            let Some(item) = items.get(self.current_index.get()) else {
+                return;
+            };
+            (item.id, item.path.clone())
+        };
+
+        let filter = gtk4::FileFilter::new();
+        filter.set_name(Some("Subtitles (SRT, VTT, ASS, SSA)"));
+        for ext in SUBTITLE_EXTENSIONS {
+            filter.add_suffix(ext);
+        }
+        let filters = gio::ListStore::new::<gtk4::FileFilter>();
+        filters.append(&filter);
+
+        let dialog = gtk4::FileDialog::builder()
+            .title("Select Subtitle File")
+            .modal(true)
+            .filters(&filters)
+            .build();
+        if let Some(parent) = Path::new(&video_path).parent() {
+            dialog.set_initial_folder(Some(&gio::File::for_path(parent)));
+        }
+
+        let v = self.clone();
+        dialog.open(Some(&self.window), gio::Cancellable::NONE, move |res| {
+            let Ok(file) = res else {
+                return; // Cancelled.
+            };
+            if !v.is_open.get() || v.current_item_id() != Some(item_id) {
+                return;
+            }
+            let path = file.path();
+            match path.as_deref().and_then(Path::to_str) {
+                Some(p) if is_supported_subtitle(Path::new(p)) => v.add_subtitle(item_id, p),
+                Some(_) => v.show_notice("Choose an SRT, VTT, ASS or SSA file"),
+                None => v.show_notice("Can't open that subtitle file"),
+            }
+        });
+    }
+
+    fn add_subtitle(&self, item_id: i64, path: &str) {
+        let token = self.subtitle_token.get() + 1;
+        self.subtitle_token.set(token);
+        if self.video_player.add_subtitle(path, token) {
+            *self.pending_subtitle.borrow_mut() = Some(PendingSubtitle {
+                item_id,
+                path: path.to_string(),
+                token,
+            });
+        } else {
+            self.show_notice(&format!("Can't open subtitle file: {}", file_label(path)));
+        }
+    }
+
+    /// Saves a picked subtitle only after mpv confirms that it could read the file.
+    fn finish_pending_subtitle(&self, token: u64, ok: bool) {
+        let pending = {
+            let mut slot = self.pending_subtitle.borrow_mut();
+            if slot.as_ref().map(|p| p.token) != Some(token) {
+                return;
+            }
+            slot.take()
+        };
+        let Some(p) = pending else {
+            return;
+        };
+        let is_current = self.current_item_id() == Some(p.item_id);
+        if !ok {
+            if is_current {
+                self.show_notice(&format!("Can't open subtitle file: {}", file_label(&p.path)));
+            }
+            return;
+        }
+        let pref = SubtitlePref {
+            path: Some(p.path),
+            visible: true,
+        };
+        (self.callbacks.on_subtitle_changed)(p.item_id, &pref);
+        if is_current {
+            self.video_player.set_subtitles_visible(true);
+            *self.subtitle.borrow_mut() = pref;
+            self.refresh_subtitle_ui();
+        }
+    }
+
+    fn toggle_subtitles(&self) {
+        if !self.video_player.has_subtitle() {
+            self.show_notice("This video has no subtitles. Add a file from the CC menu.");
+            return;
+        }
+        let visible = !self.subtitle.borrow().visible;
+        self.subtitle.borrow_mut().visible = visible;
+        self.video_player.set_subtitles_visible(visible);
+        self.save_subtitle();
+    }
+
+    /// Forgets the picked file. The file itself is never touched.
+    fn remove_subtitle(&self) {
+        if self.subtitle.borrow().path.is_none() {
+            return;
+        }
+        // A missing file was never loaded, so a selected track may be an embedded one.
+        let loaded = self
+            .subtitle
+            .borrow()
+            .path
+            .as_deref()
+            .is_some_and(|p| is_readable_file(Path::new(p)));
+        if loaded {
+            self.video_player.remove_subtitle();
+        }
+        *self.subtitle.borrow_mut() = SubtitlePref::default();
+        self.video_player.set_subtitles_visible(true);
+        self.save_subtitle();
+    }
+
+    fn save_subtitle(&self) {
+        if let Some(id) = self.current_item_id() {
+            let pref = self.subtitle.borrow().clone();
+            (self.callbacks.on_subtitle_changed)(id, &pref);
+        }
+        self.refresh_subtitle_ui();
+    }
+
+    fn refresh_subtitle_ui(&self) {
+        let has_track = self.video_player.has_subtitle();
+        let pref = self.subtitle.borrow();
+        self.cc_toggle_btn.set_sensitive(has_track);
+        self.cc_toggle_btn.set_label(if pref.visible {
+            "Hide subtitles"
+        } else {
+            "Show subtitles"
+        });
+        if let Some(child) = self.cc_toggle_btn.child() {
+            child.set_halign(gtk4::Align::Start);
+        }
+        self.cc_remove_btn.set_sensitive(pref.path.is_some());
+        if has_track && pref.visible {
+            self.cc_btn.add_css_class("active");
+        } else {
+            self.cc_btn.remove_css_class("active");
+        }
+    }
+
+    /// Lifts subtitles above the control bar while the bar is on screen.
+    fn update_subtitle_position(&self) {
+        let stage_h = self.video_player.widget().height() as f64;
+        let pos = if self.video_bar.is_visible() && stage_h > 0.0 {
+            // 12px is the bar's bottom margin in style.css.
+            let bar_h = self.video_bar.height() as f64 + 12.0;
+            (100.0 - bar_h / stage_h * 100.0).clamp(60.0, 100.0).round()
+        } else {
+            100.0
+        };
+        if pos != self.subtitle_pos.get() {
+            self.subtitle_pos.set(pos);
+            self.video_player.set_subtitle_position(pos);
         }
     }
 
@@ -1315,6 +1598,8 @@ impl LightboxView {
         self.caption_saved_label.set_text("");
         self.updating_caption.set(false);
 
+        self.cc_popover.popdown();
+        self.hide_notice();
         self.update_backdrop_blur(item.kind == MediaKind::Image);
 
         match item.kind {
@@ -1371,7 +1656,7 @@ impl LightboxView {
 
                 self.media_stack.set_visible_child_name("video");
                 self.video_player.set_scale_mode(self.scale_mode.get());
-                self.video_player.load_video(&item.path);
+                self.load_video_with_subtitle(&item);
             }
         }
     }
@@ -1660,7 +1945,7 @@ impl LightboxView {
             let top_ref = self.top_chrome_bar.clone();
             let cap_ref = self.caption_revealer.clone();
             click.connect_released(move |_, _, x, y| {
-                if v.focus_mode.get() {
+                if v.focus_mode.get() || v.cc_popover.is_visible() {
                     return;
                 }
                 let picked = v.root.pick(x, y, gtk4::PickFlags::DEFAULT);
@@ -1694,7 +1979,7 @@ impl LightboxView {
                 {
                     return glib::Propagation::Proceed;
                 }
-                if dy.abs() < 0.05 {
+                if dy.abs() < 0.05 || v.cc_popover.is_visible() {
                     return glib::Propagation::Proceed;
                 }
                 let now = Instant::now();
@@ -1790,6 +2075,29 @@ impl LightboxView {
             });
         }
 
+        // Subtitle (CC) menu.
+        {
+            let v = self.clone();
+            self.cc_add_btn.connect_clicked(move |_| {
+                v.cc_popover.popdown();
+                v.choose_subtitle();
+            });
+        }
+        {
+            let v = self.clone();
+            self.cc_toggle_btn.connect_clicked(move |_| {
+                v.cc_popover.popdown();
+                v.toggle_subtitles();
+            });
+        }
+        {
+            let v = self.clone();
+            self.cc_remove_btn.connect_clicked(move |_| {
+                v.cc_popover.popdown();
+                v.remove_subtitle();
+            });
+        }
+
         // Video Seek scrubber.
         {
             let v = self.clone();
@@ -1858,6 +2166,10 @@ impl LightboxView {
         {
             let v = self.clone();
             glib::timeout_add_local(Duration::from_millis(80), move || {
+                for (token, ok) in v.video_player.drain_command_replies() {
+                    v.finish_pending_subtitle(token, ok);
+                }
+
                 if !v.is_open.get() {
                     return glib::ControlFlow::Continue;
                 }
@@ -1875,6 +2187,7 @@ impl LightboxView {
                 // Auto-hide floating panels in fullscreen Focus Mode after 2.5s of inactivity.
                 if v.focus_mode.get()
                     && v.focus_chrome_visible.get()
+                    && !v.cc_popover.is_visible()
                     && now.duration_since(v.last_focus_activity.get())
                         >= Duration::from_millis(FOCUS_AUTOHIDE_MS)
                 {
@@ -1893,6 +2206,8 @@ impl LightboxView {
                 if v.current_kind() == Some(MediaKind::Video) {
                     if now.duration_since(v.last_video_poll.get()) >= Duration::from_millis(250) {
                         v.last_video_poll.set(now);
+                        v.refresh_subtitle_ui();
+                        v.update_subtitle_position();
                         let (pos, dur, paused, eof) = v.video_player.playback_state();
                         let ended = eof || (dur > 0.5 && pos >= dur - 0.15 && paused);
                         v.video_ended.set(ended);
@@ -1924,6 +2239,23 @@ impl LightboxView {
             });
         }
     }
+}
+
+fn is_supported_subtitle(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| SUBTITLE_EXTENSIONS.iter().any(|s| e.eq_ignore_ascii_case(s)))
+}
+
+fn is_readable_file(path: &Path) -> bool {
+    path.is_file() && std::fs::File::open(path).is_ok()
+}
+
+fn file_label(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.to_string())
 }
 
 fn load_cached_thumb_into_minimap(
@@ -1963,4 +2295,19 @@ fn transform_rgba_image(src: &RgbaImage, rotation_deg: i32, flip_h: bool, flip_v
         image::imageops::flip_vertical_in_place(&mut img);
     }
     img
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subtitle_extensions_are_case_insensitive() {
+        for ok in ["/v/a.srt", "/v/a.VTT", "/v/a b:c.Ass", "/v/ü.ssa"] {
+            assert!(is_supported_subtitle(Path::new(ok)), "{ok}");
+        }
+        for bad in ["/v/a.txt", "/v/srt", "/v/a.srt.exe"] {
+            assert!(!is_supported_subtitle(Path::new(bad)), "{bad}");
+        }
+    }
 }

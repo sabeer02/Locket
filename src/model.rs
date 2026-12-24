@@ -62,6 +62,23 @@ pub struct MediaItem {
     pub caption: String,
 }
 
+/// Remembered subtitle choice for one video.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubtitlePref {
+    /// Subtitle file the user picked, if any.
+    pub path: Option<String>,
+    pub visible: bool,
+}
+
+impl Default for SubtitlePref {
+    fn default() -> Self {
+        Self {
+            path: None,
+            visible: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortField {
     Date,

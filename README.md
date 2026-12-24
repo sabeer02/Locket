@@ -22,6 +22,7 @@
 - **Blurred Lightbox & Focus Mode:** Aspect-ratio-preserving viewer with scroll navigation and fullscreen Focus Mode (`Fit`, `Fill Page`, `Original 1:1`).
 - **Drag-to-Zoom, Rotate & Flip:** Left-click and drag any region on images or live videos to zoom straight into it, plus `±` zoom, rotate left/right, and horizontal/vertical flip.
 - **Video Controls:** Playback speed hover menu (`0.5×`–`2×`), scrubber, mute, and YouTube-style double-click `−10s` / `+10s` seek.
+- **Subtitles:** Add an `.srt`, `.vtt`, `.ass` or `.ssa` file to any video from the `CC` menu. Locket remembers it and never modifies your files.
 - **Unlimited Hearts:** Tap to add any number of hearts (`n ≥ 0`) to rank your favorites; hover the heart pill to decrement or reset.
 - **Private Captions & Fuzzy Search:** Jot down personal notes under any media item and instantly search across filenames and captions.
 - **Two Themes Only:** Pure white Light Mode and neutral charcoal Dark Mode.
@@ -56,6 +57,7 @@ Once installed, press **Super**, search **Locket**, and launch (you can also pin
 | `Space` | Play / pause video |
 | `F` | Toggle fullscreen Focus Mode |
 | `C` | Show / hide caption bar |
+| `S` | Show / hide video subtitles |
 | `H` | Add a heart (`+1`) |
 | `R` / `Shift+R` | Rotate right / left 90° |
 | `+` / `-` / `0` | Zoom in / out / reset to 100% |
