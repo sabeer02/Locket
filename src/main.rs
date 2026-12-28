@@ -102,6 +102,7 @@ mod tests {
         let first = SubtitlePref {
             path: Some("/subs/my film: één.srt".into()),
             visible: true,
+            selected_sid: None,
         };
         db.set_subtitle(a, &first).unwrap();
         assert_eq!(db.get_subtitle(a), first);
@@ -110,13 +111,33 @@ mod tests {
         let second = SubtitlePref {
             path: Some("/subs/other.vtt".into()),
             visible: false,
+            selected_sid: Some(2),
         };
         db.set_subtitle(a, &second).unwrap();
         sync_folders_in_db(&db_path, None).unwrap();
         assert_eq!(db.get_subtitle(a), second);
 
+        // Embedded track selection persists even without an external subtitle path.
+        let embedded_only = SubtitlePref {
+            path: None,
+            visible: true,
+            selected_sid: Some(5),
+        };
+        db.set_subtitle(a, &embedded_only).unwrap();
+        assert_eq!(db.get_subtitle(a), embedded_only);
+
+        // Explicit Off state (selected_sid = Some(0)) persists.
+        let disabled = SubtitlePref {
+            path: None,
+            visible: false,
+            selected_sid: Some(0),
+        };
+        db.set_subtitle(a, &disabled).unwrap();
+        assert_eq!(db.get_subtitle(a), disabled);
+
         db.set_subtitle(a, &SubtitlePref::default()).unwrap();
         assert_eq!(db.get_subtitle(a).path, None);
+        assert_eq!(db.get_subtitle(a).selected_sid, None);
 
         // Removing the folder removes its subtitle links too.
         db.set_subtitle(b, &second).unwrap();
@@ -124,6 +145,41 @@ mod tests {
         assert_eq!(db.get_subtitle(b), SubtitlePref::default());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn subtitle_track_display_labels() {
+        use crate::model::SubtitleTrack;
+
+        let t1 = SubtitleTrack {
+            id: 1,
+            title: None,
+            lang: Some("eng".into()),
+            external: false,
+            external_filename: None,
+            selected: true,
+        };
+        assert_eq!(t1.display_label(), "Track 1 [eng]");
+
+        let t2 = SubtitleTrack {
+            id: 2,
+            title: Some("SDH".into()),
+            lang: Some("eng".into()),
+            external: false,
+            external_filename: None,
+            selected: false,
+        };
+        assert_eq!(t2.display_label(), "SDH [eng]");
+
+        let t3 = SubtitleTrack {
+            id: 39,
+            title: None,
+            lang: None,
+            external: true,
+            external_filename: Some("/home/user/movie.en.srt".into()),
+            selected: false,
+        };
+        assert_eq!(t3.display_label(), "movie.en.srt");
     }
 
     #[test]

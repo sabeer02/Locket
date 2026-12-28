@@ -979,6 +979,73 @@ menubutton.cc-btn.active > button {
     color: #ffffff;
 }
 
+.cc-separator {
+    margin: 4px 0;
+}
+
+.cc-section-label {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    padding: 6px 8px 2px 8px;
+}
+
+window.theme-light .cc-section-label,
+window.theme-light .cc-empty-label {
+    color: #6b7280;
+}
+
+window.theme-dark .cc-section-label,
+window.theme-dark .cc-empty-label {
+    color: #7c818c;
+}
+
+.cc-empty-label {
+    font-size: 12px;
+    padding: 6px 8px;
+}
+
+button.cc-track-btn {
+    padding: 4px 8px;
+    min-height: 26px;
+    font-size: 12px;
+}
+
+.cc-track-check {
+    font-weight: 700;
+}
+
+button.cc-track-remove-btn {
+    background-image: none;
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+    border-radius: 6px;
+    min-width: 24px;
+    min-height: 24px;
+    padding: 0 4px;
+    font-size: 13px;
+    font-weight: 700;
+}
+
+window.theme-light button.cc-track-remove-btn {
+    color: #6b7280;
+}
+
+window.theme-light button.cc-track-remove-btn:hover {
+    background-color: #fee2e2;
+    color: #dc2626;
+}
+
+window.theme-dark button.cc-track-remove-btn {
+    color: #7c818c;
+}
+
+window.theme-dark button.cc-track-remove-btn:hover {
+    background-color: rgba(239, 68, 68, 0.18);
+    color: #f87171;
+}
+
 .stage-notice {
     background-color: rgba(18, 20, 25, 0.9);
     border: 1px solid rgba(255, 255, 255, 0.18);

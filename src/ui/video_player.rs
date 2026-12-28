@@ -6,6 +6,7 @@ use std::sync::Arc;
 use gtk4::glib;
 use gtk4::prelude::*;
 
+use crate::model::SubtitleTrack;
 use crate::mpv_ffi::MpvPlayer;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -22,6 +23,7 @@ struct LoadRequest {
     muted: bool,
     subtitle: Option<String>,
     subtitles_visible: bool,
+    selected_sid: Option<i64>,
 }
 
 impl LoadRequest {
@@ -32,6 +34,7 @@ impl LoadRequest {
             self.muted,
             self.subtitle.as_deref(),
             self.subtitles_visible,
+            self.selected_sid,
         );
     }
 }
@@ -153,13 +156,20 @@ impl VideoPlayerWidget {
         &self.gl_area
     }
 
-    pub fn load_video(&self, path: &str, subtitle: Option<&str>, subtitles_visible: bool) {
+    pub fn load_video(
+        &self,
+        path: &str,
+        subtitle: Option<&str>,
+        subtitles_visible: bool,
+        selected_sid: Option<i64>,
+    ) {
         self.load_internal(LoadRequest {
             path: path.to_string(),
             loop_inf: false,
             muted: false,
             subtitle: subtitle.map(str::to_string),
             subtitles_visible,
+            selected_sid,
         });
     }
 
@@ -170,6 +180,7 @@ impl VideoPlayerWidget {
             muted: true,
             subtitle: None,
             subtitles_visible: false,
+            selected_sid: None,
         });
     }
 
@@ -191,9 +202,23 @@ impl VideoPlayerWidget {
             .is_some_and(|mpv| mpv.add_subtitle(path, token))
     }
 
-    pub fn remove_subtitle(&self) {
+    pub fn list_subtitle_tracks(&self) -> Vec<SubtitleTrack> {
+        self.player
+            .borrow()
+            .as_ref()
+            .map(|mpv| mpv.list_subtitle_tracks())
+            .unwrap_or_default()
+    }
+
+    pub fn select_subtitle_track(&self, sid: Option<i64>) {
         if let Some(ref mpv) = *self.player.borrow() {
-            mpv.remove_subtitle();
+            mpv.select_subtitle_track(sid);
+        }
+    }
+
+    pub fn remove_external_subtitle(&self, sid: i64) {
+        if let Some(ref mpv) = *self.player.borrow() {
+            mpv.remove_external_subtitle(sid);
         }
     }
 

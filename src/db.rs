@@ -71,7 +71,8 @@ impl Database {
             CREATE TABLE IF NOT EXISTS video_subtitles (
                 media_id INTEGER PRIMARY KEY REFERENCES media_items(id) ON DELETE CASCADE,
                 path TEXT,
-                visible INTEGER NOT NULL DEFAULT 1
+                visible INTEGER NOT NULL DEFAULT 1,
+                selected_sid INTEGER
             );
 
             CREATE TABLE IF NOT EXISTS settings (
@@ -79,7 +80,12 @@ impl Database {
                 value TEXT NOT NULL
             );
             ",
-        )
+        )?;
+        // Safe migration for existing databases created before `selected_sid` existed.
+        let _ = self
+            .conn
+            .execute("ALTER TABLE video_subtitles ADD COLUMN selected_sid INTEGER", []);
+        Ok(())
     }
 
     pub fn get_setting(&self, key: &str) -> Option<String> {
@@ -251,12 +257,13 @@ impl Database {
     pub fn get_subtitle(&self, item_id: i64) -> SubtitlePref {
         self.conn
             .query_row(
-                "SELECT path, visible FROM video_subtitles WHERE media_id = ?1",
+                "SELECT path, visible, selected_sid FROM video_subtitles WHERE media_id = ?1",
                 params![item_id],
                 |row| {
                     Ok(SubtitlePref {
                         path: row.get(0)?,
                         visible: row.get(1)?,
+                        selected_sid: row.get(2)?,
                     })
                 },
             )
@@ -265,11 +272,12 @@ impl Database {
 
     pub fn set_subtitle(&self, item_id: i64, pref: &SubtitlePref) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO video_subtitles (media_id, path, visible) VALUES (?1, ?2, ?3)
+            "INSERT INTO video_subtitles (media_id, path, visible, selected_sid) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(media_id) DO UPDATE SET
                 path = excluded.path,
-                visible = excluded.visible",
-            params![item_id, pref.path, pref.visible],
+                visible = excluded.visible,
+                selected_sid = excluded.selected_sid",
+            params![item_id, pref.path, pref.visible, pref.selected_sid],
         )?;
         Ok(())
     }

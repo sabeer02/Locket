@@ -108,7 +108,7 @@ pub struct LightboxView {
     cc_popover: gtk4::Popover,
     cc_add_btn: gtk4::Button,
     cc_toggle_btn: gtk4::Button,
-    cc_remove_btn: gtk4::Button,
+    cc_tracks_box: gtk4::Box,
     notice_label: gtk4::Label,
     seek_hud_left: gtk4::Label,
     seek_hud_right: gtk4::Label,
@@ -472,17 +472,32 @@ impl LightboxView {
         cc_popover.set_has_arrow(false);
         cc_popover.set_position(gtk4::PositionType::Top);
         let cc_menu_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-        cc_menu_box.set_width_request(170);
+        cc_menu_box.set_width_request(240);
         let cc_add_btn = gtk4::Button::with_label("Add subtitle file…");
         let cc_toggle_btn = gtk4::Button::with_label("Hide subtitles");
-        let cc_remove_btn = gtk4::Button::with_label("Remove subtitle");
-        for b in [&cc_add_btn, &cc_toggle_btn, &cc_remove_btn] {
+        for b in [&cc_add_btn, &cc_toggle_btn] {
             b.add_css_class("menu-option");
             if let Some(child) = b.child() {
                 child.set_halign(gtk4::Align::Start);
             }
             cc_menu_box.append(b);
         }
+
+        let cc_sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
+        cc_sep.add_css_class("cc-separator");
+        cc_menu_box.append(&cc_sep);
+
+        let cc_tracks_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        let cc_tracks_scroll = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .vscrollbar_policy(gtk4::PolicyType::Automatic)
+            .propagate_natural_height(true)
+            .max_content_height(280)
+            .child(&cc_tracks_box)
+            .build();
+        cc_tracks_scroll.add_css_class("cc-tracks-scroll");
+        cc_menu_box.append(&cc_tracks_scroll);
+
         cc_popover.set_child(Some(&cc_menu_box));
 
         let cc_btn = gtk4::MenuButton::builder()
@@ -734,7 +749,7 @@ impl LightboxView {
             cc_popover,
             cc_add_btn,
             cc_toggle_btn,
-            cc_remove_btn,
+            cc_tracks_box,
             notice_label,
             seek_hud_left,
             seek_hud_right,
@@ -1022,7 +1037,7 @@ impl LightboxView {
             other => other,
         };
         self.video_player
-            .load_video(&item.path, usable, pref.visible);
+            .load_video(&item.path, usable, pref.visible, pref.selected_sid);
         *self.subtitle.borrow_mut() = pref;
         self.refresh_subtitle_ui();
     }
@@ -1106,17 +1121,26 @@ impl LightboxView {
         let pref = SubtitlePref {
             path: Some(p.path),
             visible: true,
+            selected_sid: None,
         };
         (self.callbacks.on_subtitle_changed)(p.item_id, &pref);
         if is_current {
             self.video_player.set_subtitles_visible(true);
             *self.subtitle.borrow_mut() = pref;
             self.refresh_subtitle_ui();
+            if self.cc_popover.is_visible() {
+                self.rebuild_cc_tracks_menu();
+            }
         }
     }
 
     fn toggle_subtitles(&self) {
         if !self.video_player.has_subtitle() {
+            let tracks = self.video_player.list_subtitle_tracks();
+            if let Some(first) = tracks.first() {
+                self.select_subtitle_track(first.id, first.external);
+                return;
+            }
             self.show_notice("This video has no subtitles. Add a file from the CC menu.");
             return;
         }
@@ -1126,24 +1150,133 @@ impl LightboxView {
         self.save_subtitle();
     }
 
-    /// Forgets the picked file. The file itself is never touched.
-    fn remove_subtitle(&self) {
-        if self.subtitle.borrow().path.is_none() {
+    fn select_subtitle_off(&self) {
+        self.video_player.select_subtitle_track(None);
+        self.video_player.set_subtitles_visible(false);
+        {
+            let mut pref = self.subtitle.borrow_mut();
+            pref.visible = false;
+            pref.selected_sid = Some(0);
+        }
+        self.save_subtitle();
+    }
+
+    fn select_subtitle_track(&self, sid: i64, is_external: bool) {
+        self.video_player.select_subtitle_track(Some(sid));
+        self.video_player.set_subtitles_visible(true);
+        {
+            let mut pref = self.subtitle.borrow_mut();
+            pref.visible = true;
+            pref.selected_sid = if is_external { None } else { Some(sid) };
+        }
+        self.save_subtitle();
+    }
+
+    /// Removes an external subtitle track from libmpv and forgets the saved path if it matches.
+    fn remove_external_subtitle_track(&self, sid: i64, ext_filename: Option<String>) {
+        self.video_player.remove_external_subtitle(sid);
+        {
+            let mut pref = self.subtitle.borrow_mut();
+            let should_clear = match (pref.path.as_deref(), ext_filename.as_deref()) {
+                (Some(saved), Some(ext)) => {
+                    saved == ext || file_label(saved) == file_label(ext)
+                }
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if should_clear {
+                pref.path = None;
+            }
+        }
+        self.save_subtitle();
+        self.rebuild_cc_tracks_menu();
+    }
+
+    fn rebuild_cc_tracks_menu(&self) {
+        while let Some(child) = self.cc_tracks_box.first_child() {
+            self.cc_tracks_box.remove(&child);
+        }
+
+        let tracks = self.video_player.list_subtitle_tracks();
+        let pref_visible = self.subtitle.borrow().visible;
+        let has_any = !tracks.is_empty();
+        self.cc_toggle_btn.set_sensitive(has_any);
+
+        if !has_any {
+            let empty = gtk4::Label::new(Some("No subtitle tracks"));
+            empty.set_halign(gtk4::Align::Start);
+            empty.add_css_class("cc-empty-label");
+            self.cc_tracks_box.append(&empty);
             return;
         }
-        // A missing file was never loaded, so a selected track may be an embedded one.
-        let loaded = self
-            .subtitle
-            .borrow()
-            .path
-            .as_deref()
-            .is_some_and(|p| is_readable_file(Path::new(p)));
-        if loaded {
-            self.video_player.remove_subtitle();
+
+        let any_active = tracks.iter().any(|t| t.selected) && pref_visible;
+
+        // "Off" row to disable subtitles completely.
+        {
+            let off_btn = make_cc_track_button("Off", !any_active);
+            let v = self.clone();
+            off_btn.connect_clicked(move |_| {
+                v.cc_popover.popdown();
+                v.select_subtitle_off();
+            });
+            self.cc_tracks_box.append(&off_btn);
         }
-        *self.subtitle.borrow_mut() = SubtitlePref::default();
-        self.video_player.set_subtitles_visible(true);
-        self.save_subtitle();
+
+        let (external_tracks, embedded_tracks): (Vec<_>, Vec<_>) =
+            tracks.into_iter().partition(|t| t.external);
+
+        if !external_tracks.is_empty() {
+            let header = gtk4::Label::new(Some("EXTERNAL"));
+            header.set_halign(gtk4::Align::Start);
+            header.add_css_class("cc-section-label");
+            self.cc_tracks_box.append(&header);
+
+            for track in external_tracks {
+                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+                let is_active = track.selected && pref_visible;
+                let btn = make_cc_track_button(&track.display_label(), is_active);
+                btn.set_hexpand(true);
+                let sid = track.id;
+                let v = self.clone();
+                btn.connect_clicked(move |_| {
+                    v.cc_popover.popdown();
+                    v.select_subtitle_track(sid, true);
+                });
+
+                let rm_btn = gtk4::Button::with_label("×");
+                rm_btn.add_css_class("cc-track-remove-btn");
+                rm_btn.set_tooltip_text(Some("Remove external subtitle"));
+                let ext_file = track.external_filename.clone();
+                let v_rm = self.clone();
+                rm_btn.connect_clicked(move |_| {
+                    v_rm.remove_external_subtitle_track(sid, ext_file.clone());
+                });
+
+                row.append(&btn);
+                row.append(&rm_btn);
+                self.cc_tracks_box.append(&row);
+            }
+        }
+
+        if !embedded_tracks.is_empty() {
+            let header = gtk4::Label::new(Some("EMBEDDED"));
+            header.set_halign(gtk4::Align::Start);
+            header.add_css_class("cc-section-label");
+            self.cc_tracks_box.append(&header);
+
+            for track in embedded_tracks {
+                let is_active = track.selected && pref_visible;
+                let btn = make_cc_track_button(&track.display_label(), is_active);
+                let sid = track.id;
+                let v = self.clone();
+                btn.connect_clicked(move |_| {
+                    v.cc_popover.popdown();
+                    v.select_subtitle_track(sid, false);
+                });
+                self.cc_tracks_box.append(&btn);
+            }
+        }
     }
 
     fn save_subtitle(&self) {
@@ -1157,8 +1290,10 @@ impl LightboxView {
     fn refresh_subtitle_ui(&self) {
         let has_track = self.video_player.has_subtitle();
         let pref = self.subtitle.borrow();
-        self.cc_toggle_btn.set_sensitive(has_track);
-        self.cc_toggle_btn.set_label(if pref.visible {
+        let showing = has_track && pref.visible;
+        self.cc_toggle_btn
+            .set_sensitive(has_track || pref.selected_sid == Some(0));
+        self.cc_toggle_btn.set_label(if showing {
             "Hide subtitles"
         } else {
             "Show subtitles"
@@ -1166,8 +1301,7 @@ impl LightboxView {
         if let Some(child) = self.cc_toggle_btn.child() {
             child.set_halign(gtk4::Align::Start);
         }
-        self.cc_remove_btn.set_sensitive(pref.path.is_some());
-        if has_track && pref.visible {
+        if showing {
             self.cc_btn.add_css_class("active");
         } else {
             self.cc_btn.remove_css_class("active");
@@ -2229,6 +2363,12 @@ impl LightboxView {
         // Subtitle (CC) menu.
         {
             let v = self.clone();
+            self.cc_popover.connect_show(move |_| {
+                v.rebuild_cc_tracks_menu();
+            });
+        }
+        {
+            let v = self.clone();
             self.cc_add_btn.connect_clicked(move |_| {
                 v.cc_popover.popdown();
                 v.choose_subtitle();
@@ -2239,13 +2379,6 @@ impl LightboxView {
             self.cc_toggle_btn.connect_clicked(move |_| {
                 v.cc_popover.popdown();
                 v.toggle_subtitles();
-            });
-        }
-        {
-            let v = self.clone();
-            self.cc_remove_btn.connect_clicked(move |_| {
-                v.cc_popover.popdown();
-                v.remove_subtitle();
             });
         }
 
@@ -2390,6 +2523,32 @@ impl LightboxView {
             });
         }
     }
+}
+
+fn make_cc_track_button(label: &str, active: bool) -> gtk4::Button {
+    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let check = gtk4::Label::new(Some(if active { "✓" } else { "" }));
+    check.set_width_chars(2);
+    check.set_xalign(0.5);
+    check.add_css_class("cc-track-check");
+
+    let text = gtk4::Label::new(Some(label));
+    text.set_xalign(0.0);
+    text.set_hexpand(true);
+    text.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    text.set_max_width_chars(26);
+
+    row.append(&check);
+    row.append(&text);
+
+    let btn = gtk4::Button::new();
+    btn.set_child(Some(&row));
+    btn.add_css_class("menu-option");
+    btn.add_css_class("cc-track-btn");
+    if active {
+        btn.add_css_class("active");
+    }
+    btn
 }
 
 fn is_supported_subtitle(path: &Path) -> bool {
