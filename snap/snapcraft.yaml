@@ -1,0 +1,44 @@
+name: locket
+base: core24
+version: '1.0.0'
+summary: Fast, minimalist Linux media viewer
+description: |
+  Locket is a fast, minimalist Linux media viewer crafted for distraction-free
+  browsing across pure Light and Dark themes. Bring photos, GIFs, and videos
+  together into one clean timeline, scroll effortlessly to surf through media,
+  drag-to-zoom into fine details, shower favorite moments with unlimited hearts,
+  tuck private thoughts into captions, switch embedded or external subtitles,
+  and rediscover any memory instantly with fuzzy search.
+license: MIT
+source-code: https://github.com/sabeer02/Locket
+issues: https://github.com/sabeer02/Locket/issues
+website: https://github.com/sabeer02/Locket
+icon: snap/gui/locket.svg
+
+grade: stable
+confinement: strict
+
+apps:
+  locket:
+    command: bin/locket
+    extensions: [gnome]
+    plugs:
+      - home
+      - removable-media
+      - opengl
+      - audio-playback
+
+parts:
+  locket:
+    plugin: rust
+    source: .
+    build-packages:
+      - pkg-config
+      - libmpv-dev
+      - libsqlite3-dev
+      - libepoxy-dev
+    stage-packages:
+      - libmpv2
+      - libsqlite3-0
+      - libepoxy0
+      - ffmpeg
