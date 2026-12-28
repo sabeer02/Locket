@@ -5,3 +5,4 @@ Cargo.lock
 *.db-wal
 .DS_Store
 locket_ad_6s.mp4
+*.snap

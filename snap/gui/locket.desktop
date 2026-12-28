@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Locket
+Comment=Fast, minimalist media viewer for photos, GIFs, and videos
+Exec=locket
+Icon=${SNAP}/meta/gui/locket.svg
+Terminal=false
+Categories=Graphics;AudioVideo;Viewer;
+StartupWMClass=io.local.Locket
+StartupNotify=true
