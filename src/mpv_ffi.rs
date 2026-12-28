@@ -5,6 +5,8 @@ use std::os::raw::{c_char, c_double, c_int, c_void};
 use std::ptr;
 use std::sync::{Arc, OnceLock};
 
+use crate::model::SubtitleTrack;
+
 #[repr(C)]
 pub struct mpv_handle {
     _private: [u8; 0],
@@ -98,6 +100,7 @@ extern "C" {
         format: c_int,
         data: *mut c_void,
     ) -> c_int;
+    fn mpv_free(data: *mut c_void);
     fn mpv_render_context_create(
         res: *mut *mut mpv_render_context,
         mpv: *mut mpv_handle,
@@ -369,6 +372,7 @@ impl MpvPlayer {
         muted: bool,
         subtitle: Option<&str>,
         subtitles_visible: bool,
+        selected_sid: Option<i64>,
     ) {
         self.set_transform(0, false, false);
         self.set_zoom_pan(1.0, 0.5, 0.5);
@@ -378,25 +382,77 @@ impl MpvPlayer {
         self.set_double_prop("speed", 1.0);
         // Reset track choice and external files so subtitles never leak into the next video.
         // `append` takes the path verbatim, so ':' in file names is safe.
-        self.set_string_prop("sid", "auto");
-        self.set_subtitles_visible(subtitles_visible);
         self.command(&["change-list", "sub-files", "clr", ""]);
         if let Some(sub) = subtitle {
             self.command(&["change-list", "sub-files", "append", sub]);
+            self.set_string_prop("sid", "auto");
+        } else {
+            match selected_sid {
+                Some(0) => self.set_string_prop("sid", "no"),
+                Some(id) if id > 0 => self.set_string_prop("sid", &id.to_string()),
+                _ => self.set_string_prop("sid", "auto"),
+            }
         }
+        self.set_subtitles_visible(subtitles_visible);
         self.command(&["loadfile", path, "replace"]);
+    }
+
+    /// Queries all subtitle tracks (embedded and external) currently known to libmpv.
+    pub fn list_subtitle_tracks(&self) -> Vec<SubtitleTrack> {
+        let count = self.get_int_prop("track-list/count").unwrap_or(0);
+        if count <= 0 {
+            return Vec::new();
+        }
+        let mut tracks = Vec::new();
+        for i in 0..count {
+            let kind = self.get_string_prop(&format!("track-list/{i}/type"));
+            if kind.as_deref() != Some("sub") {
+                continue;
+            }
+            let Some(id) = self.get_int_prop(&format!("track-list/{i}/id")) else {
+                continue;
+            };
+            tracks.push(SubtitleTrack {
+                id,
+                title: self.get_string_prop(&format!("track-list/{i}/title")),
+                lang: self.get_string_prop(&format!("track-list/{i}/lang")),
+                external: self
+                    .get_flag_prop(&format!("track-list/{i}/external"))
+                    .unwrap_or(false),
+                external_filename: self
+                    .get_string_prop(&format!("track-list/{i}/external-filename")),
+                selected: self
+                    .get_flag_prop(&format!("track-list/{i}/selected"))
+                    .unwrap_or(false),
+            });
+        }
+        tracks
+    }
+
+    /// Selects a specific subtitle track ID, or disables subtitles when `None`.
+    pub fn select_subtitle_track(&self, sid: Option<i64>) {
+        match sid {
+            Some(id) if id > 0 => {
+                self.set_string_prop("sid", &id.to_string());
+                self.set_subtitles_visible(true);
+            }
+            _ => {
+                self.set_string_prop("sid", "no");
+            }
+        }
+    }
+
+    /// Removes an external subtitle track by its mpv track ID.
+    pub fn remove_external_subtitle(&self, sid: i64) {
+        if sid > 0 {
+            self.command(&["sub-remove", &sid.to_string()]);
+        }
     }
 
     /// Adds and selects a subtitle file for the current video. The outcome arrives later
     /// from `drain_command_replies` under the same non-zero `token`.
     pub fn add_subtitle(&self, path: &str, token: u64) -> bool {
         self.command_with_reply(&["sub-add", path, "select"], token)
-    }
-
-    /// Deselects the subtitle until the next load. Unlike `sub-remove`, this also holds
-    /// when the video is still loading.
-    pub fn remove_subtitle(&self) {
-        self.set_string_prop("sid", "no");
     }
 
     pub fn set_subtitles_visible(&self, visible: bool) {
@@ -592,6 +648,27 @@ impl MpvPlayer {
         } else {
             None
         }
+    }
+
+    fn get_string_prop(&self, name: &str) -> Option<String> {
+        let cn = CString::new(name).ok()?;
+        let mut raw: *mut c_char = ptr::null_mut();
+        let rc = unsafe {
+            mpv_get_property(
+                self.handle,
+                cn.as_ptr(),
+                MPV_FORMAT_STRING,
+                (&mut raw as *mut *mut c_char) as *mut c_void,
+            )
+        };
+        if rc < 0 || raw.is_null() {
+            return None;
+        }
+        let s = unsafe { CStr::from_ptr(raw).to_string_lossy().into_owned() };
+        unsafe {
+            mpv_free(raw as *mut c_void);
+        }
+        Some(s)
     }
 
     fn get_int_prop(&self, name: &str) -> Option<i64> {

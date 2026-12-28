@@ -62,12 +62,67 @@ pub struct MediaItem {
     pub caption: String,
 }
 
+/// A subtitle track reported by libmpv (embedded in the container or loaded externally).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubtitleTrack {
+    pub id: i64,
+    pub title: Option<String>,
+    pub lang: Option<String>,
+    pub external: bool,
+    pub external_filename: Option<String>,
+    pub selected: bool,
+}
+
+impl SubtitleTrack {
+    /// Human-readable label shown in the CC popover menu.
+    pub fn display_label(&self) -> String {
+        let lang = self
+            .lang
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let title = self
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if self.external {
+            let name = self
+                .external_filename
+                .as_deref()
+                .and_then(|p| std::path::Path::new(p).file_name())
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .or(title);
+            return match (name, lang) {
+                (Some(n), Some(l)) => format!("{n} [{l}]"),
+                (Some(n), None) => n.to_string(),
+                (None, Some(l)) => format!("External {} [{l}]", self.id),
+                (None, None) => format!("External {}", self.id),
+            };
+        }
+
+        match (title, lang) {
+            (Some(t), Some(l)) => format!("{t} [{l}]"),
+            (Some(t), None) => t.to_string(),
+            (None, Some(l)) => format!("Track {} [{l}]", self.id),
+            (None, None) => format!("Track {}", self.id),
+        }
+    }
+}
+
 /// Remembered subtitle choice for one video.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubtitlePref {
-    /// Subtitle file the user picked, if any.
+    /// External subtitle file the user picked, if any.
     pub path: Option<String>,
     pub visible: bool,
+    /// Preferred subtitle track ID:
+    /// - `None`: default / auto (or external track when `path` is set)
+    /// - `Some(0)`: subtitles explicitly turned Off
+    /// - `Some(id)` (`id > 0`): specific embedded subtitle track ID
+    pub selected_sid: Option<i64>,
 }
 
 impl Default for SubtitlePref {
@@ -75,6 +130,7 @@ impl Default for SubtitlePref {
         Self {
             path: None,
             visible: true,
+            selected_sid: None,
         }
     }
 }
