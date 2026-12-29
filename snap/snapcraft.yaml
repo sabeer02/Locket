@@ -2,14 +2,19 @@ name: locket
 title: Locket
 base: core24
 version: '1.0.0'
-summary: Fast, minimalist Linux media viewer
+summary: Fast, minimalist photo gallery, video player & media journal
 description: |
-  Locket is a fast, minimalist Linux media viewer crafted for distraction-free
-  browsing across pure Light and Dark themes. Bring photos, GIFs, and videos
-  together into one clean timeline, scroll effortlessly to surf through media,
-  drag-to-zoom into fine details, shower favorite moments with unlimited hearts,
-  tuck private thoughts into captions, switch embedded or external subtitles,
-  and rediscover any memory instantly with fuzzy search.
+  Locket is a fast, minimalist Linux photo gallery, video player, and personal
+  media journal — designed for effortless browsing in pure Light and Dark themes.
+
+  Key features:
+  - Scroll Through Media: Glide smoothly from one photo, GIF, or video to the next with your scroll wheel.
+  - Unified Gallery Timeline: Organize photos, GIFs, and videos across multiple folders with separate Images and Videos views.
+  - Faster Video Rendering: Hardware-accelerated playback that loads and renders videos faster than traditional media players, with speed presets and scrubbing.
+  - Up to 800% Zoom: Drag-to-zoom right into fine details, pan in full original resolution with an auto-hiding minimap, and rotate or flip on the fly.
+  - Media Journal (Captions): Write personal notes, memories, or stories beneath any photo or video to turn your gallery into a private journal.
+  - Unlimited Hearts & Fuzzy Search: Like favorite moments as many times as you want and find any photo, video, or journal note instantly.
+  - Embedded & External Subtitles (CC): Switch built-in subtitle tracks or load external .srt, .vtt, .ass, and .ssa files.
 license: MIT
 source-code: https://github.com/sabeer02/Locket
 issues: https://github.com/sabeer02/Locket/issues
