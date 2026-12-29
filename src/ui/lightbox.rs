@@ -1763,6 +1763,7 @@ impl LightboxView {
             self.window.fullscreen();
             self.top_chrome_bar.set_visible(false);
             self.caption_revealer.set_reveal_child(false);
+            self.caption_revealer.set_visible(false);
             self.stage_overlay.add_css_class("focus-fullscreen");
             self.scale_mode_btn.set_visible(true);
             self.focus_btn.set_label("✕");
@@ -1771,6 +1772,7 @@ impl LightboxView {
             self.last_focus_activity.set(Instant::now());
             self.set_focus_chrome_visible(true);
             if let Some(parent) = self.stage_overlay.parent().and_downcast::<gtk4::Box>() {
+                parent.set_spacing(0);
                 parent.set_margin_top(0);
                 parent.set_margin_bottom(0);
                 parent.set_margin_start(0);
@@ -1779,6 +1781,7 @@ impl LightboxView {
         } else {
             self.window.unfullscreen();
             self.top_chrome_bar.set_visible(true);
+            self.caption_revealer.set_visible(true);
             self.caption_revealer
                 .set_reveal_child(self.caption_visible.get());
             self.stage_overlay.remove_css_class("focus-fullscreen");
@@ -1789,6 +1792,7 @@ impl LightboxView {
             self.set_focus_chrome_visible(true);
             self.set_scale_mode(ScaleMode::Fit);
             if let Some(parent) = self.stage_overlay.parent().and_downcast::<gtk4::Box>() {
+                parent.set_spacing(10);
                 parent.set_margin_top(20);
                 parent.set_margin_bottom(20);
                 parent.set_margin_start(40);

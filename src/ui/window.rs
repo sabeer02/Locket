@@ -26,7 +26,7 @@ const PAGE_CHUNK: usize = 120;
 const THUMB_TILE_PX: i32 = 200;
 const MAX_CACHED_TEXTURES: usize = 180; // ~45 MB max decoded thumbnail RAM budget
 const DEFAULT_WINDOW_WIDTH: i32 = 1280;
-const MIN_SIDEBAR_PX: i32 = 132;
+const MIN_SIDEBAR_PX: i32 = 200;
 
 struct TileWidgets {
     picture: gtk4::Picture,
@@ -232,7 +232,7 @@ impl AppController {
         topbar.set_end_widget(Some(&right_controls));
 
         // ================= BODY (RESIZABLE EXPLORER + FULL-WIDTH TIMELINE) =================
-        let default_sidebar_px = (DEFAULT_WINDOW_WIDTH / 10).max(MIN_SIDEBAR_PX);
+        let default_sidebar_px = (DEFAULT_WINDOW_WIDTH / 7).max(MIN_SIDEBAR_PX);
 
         let body_paned = gtk4::Paned::new(gtk4::Orientation::Horizontal);
         body_paned.set_hexpand(true);
@@ -257,7 +257,6 @@ impl AppController {
         sidebar_title.add_css_class("sidebar-title");
         sidebar_title.set_halign(gtk4::Align::Start);
         sidebar_title.set_hexpand(true);
-        sidebar_title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
 
         let add_folder_btn = gtk4::Button::with_label("+");
         add_folder_btn.add_css_class("sidebar-mini-btn");
