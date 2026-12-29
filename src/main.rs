@@ -13,8 +13,14 @@ const APP_ID: &str = "io.local.Locket";
 const STYLE_CSS: &str = include_str!("../resources/style.css");
 
 fn main() {
+    let flags = if std::env::var_os("SNAP").is_some() {
+        gtk4::gio::ApplicationFlags::NON_UNIQUE
+    } else {
+        gtk4::gio::ApplicationFlags::empty()
+    };
     let app = gtk4::Application::builder()
         .application_id(APP_ID)
+        .flags(flags)
         .build();
 
     app.connect_startup(|_| {

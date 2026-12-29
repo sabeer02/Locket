@@ -1,4 +1,5 @@
 name: locket
+title: Locket
 base: core24
 version: '1.0.0'
 summary: Fast, minimalist Linux media viewer
@@ -13,6 +14,7 @@ license: MIT
 source-code: https://github.com/sabeer02/Locket
 issues: https://github.com/sabeer02/Locket/issues
 website: https://github.com/sabeer02/Locket
+contact: https://github.com/sabeer02/Locket/issues
 icon: snap/gui/locket.svg
 
 grade: stable
@@ -22,6 +24,8 @@ apps:
   locket:
     command: bin/locket
     extensions: [gnome]
+    environment:
+      LD_LIBRARY_PATH: "$SNAP/gnome-platform/usr/lib/x86_64-linux-gnu/blas:$SNAP/gnome-platform/usr/lib/x86_64-linux-gnu/lapack:$SNAP/gnome-platform/usr/lib/aarch64-linux-gnu/blas:$SNAP/gnome-platform/usr/lib/aarch64-linux-gnu/lapack:$LD_LIBRARY_PATH"
     plugs:
       - home
       - removable-media
@@ -30,9 +34,12 @@ apps:
 
 parts:
   locket:
-    plugin: rust
+    plugin: nil
     source: .
+    build-snaps:
+      - rustup/latest/stable
     build-packages:
+      - build-essential
       - pkg-config
       - libmpv-dev
       - libsqlite3-dev
@@ -42,3 +49,21 @@ parts:
       - libsqlite3-0
       - libepoxy0
       - ffmpeg
+    override-build: |
+      unset LD_LIBRARY_PATH
+      rm -f /usr/local/bin/rustup /usr/local/bin/cargo /usr/local/bin/rustc
+      rustup default stable
+      cargo build --release
+      install -Dm755 target/release/locket "$CRAFT_PART_INSTALL/bin/locket"
+
+  cleanup:
+    after: [locket]
+    plugin: nil
+    build-snaps:
+      - core24
+      - gnome-46-2404
+    override-prime: |
+      set -eux
+      for snap in "core24" "gnome-46-2404"; do
+        cd "/snap/$snap/current" && find . -type f,l -exec rm -f "$CRAFT_PRIME/{}" \;
+      done
