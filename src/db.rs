@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection, Result};
@@ -236,8 +236,47 @@ impl Database {
         }
     }
 
+    /// Looks up already-indexed `MediaItem` records by exact path so opening files
+    /// from the file manager or CLI preserves existing hearts, captions, and subtitles.
+    pub fn get_media_by_paths(&self, paths: &[String]) -> HashMap<String, MediaItem> {
+        let mut out = HashMap::new();
+        if paths.is_empty() {
+            return out;
+        }
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id, folder_id, path, file_name, kind, size_bytes, modified_ts, duration_secs, hearts, caption
+             FROM media_items
+             WHERE path = ?1",
+        ) else {
+            return out;
+        };
+        for p in paths {
+            if let Ok(item) = stmt.query_row(params![p], |row| {
+                let kind_str: String = row.get(4)?;
+                Ok(MediaItem {
+                    id: row.get(0)?,
+                    folder_id: row.get(1)?,
+                    path: row.get(2)?,
+                    file_name: row.get(3)?,
+                    kind: MediaKind::from_str(&kind_str),
+                    size_bytes: row.get(5)?,
+                    modified_ts: row.get(6)?,
+                    duration_secs: row.get(7)?,
+                    hearts: row.get(8)?,
+                    caption: row.get(9)?,
+                })
+            }) {
+                out.insert(item.path.clone(), item);
+            }
+        }
+        out
+    }
+
     pub fn set_hearts(&self, item_id: i64, hearts: i64) -> Result<i64> {
         let clamped = hearts.max(0);
+        if item_id <= 0 {
+            return Ok(clamped);
+        }
         self.conn.execute(
             "UPDATE media_items SET hearts = ?1 WHERE id = ?2",
             params![clamped, item_id],
@@ -246,6 +285,9 @@ impl Database {
     }
 
     pub fn set_caption(&self, item_id: i64, caption: &str) -> Result<()> {
+        if item_id <= 0 {
+            return Ok(());
+        }
         self.conn.execute(
             "UPDATE media_items SET caption = ?1 WHERE id = ?2",
             params![caption, item_id],
@@ -255,6 +297,9 @@ impl Database {
 
     /// Returns the remembered subtitle choice, or the default when none was saved.
     pub fn get_subtitle(&self, item_id: i64) -> SubtitlePref {
+        if item_id <= 0 {
+            return SubtitlePref::default();
+        }
         self.conn
             .query_row(
                 "SELECT path, visible, selected_sid FROM video_subtitles WHERE media_id = ?1",
@@ -271,6 +316,9 @@ impl Database {
     }
 
     pub fn set_subtitle(&self, item_id: i64, pref: &SubtitlePref) -> Result<()> {
+        if item_id <= 0 {
+            return Ok(());
+        }
         self.conn.execute(
             "INSERT INTO video_subtitles (media_id, path, visible, selected_sid) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(media_id) DO UPDATE SET

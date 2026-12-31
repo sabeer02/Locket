@@ -6,6 +6,10 @@ mod search;
 mod thumbs;
 mod ui;
 
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+
 use gtk4::gdk;
 use gtk4::prelude::*;
 
@@ -13,15 +17,17 @@ const APP_ID: &str = "io.local.Locket";
 const STYLE_CSS: &str = include_str!("../resources/style.css");
 
 fn main() {
-    let flags = if std::env::var_os("SNAP").is_some() {
-        gtk4::gio::ApplicationFlags::NON_UNIQUE
-    } else {
-        gtk4::gio::ApplicationFlags::empty()
-    };
+    let mut flags = gtk4::gio::ApplicationFlags::HANDLES_OPEN;
+    if std::env::var_os("SNAP").is_some() {
+        flags |= gtk4::gio::ApplicationFlags::NON_UNIQUE;
+    }
     let app = gtk4::Application::builder()
         .application_id(APP_ID)
         .flags(flags)
         .build();
+
+    let controller_slot: Rc<RefCell<Option<ui::window::AppController>>> =
+        Rc::new(RefCell::new(None));
 
     app.connect_startup(|_| {
         // Ensure C numeric locale before any libmpv call.
@@ -45,14 +51,35 @@ fn main() {
         gtk4::Window::set_default_icon_name(APP_ID);
     });
 
-    app.connect_activate(|app| {
-        if let Some(win) = app.active_window() {
-            win.present();
-            return;
-        }
-        let window = ui::window::AppController::build(app);
-        window.present();
-    });
+    {
+        let slot = Rc::clone(&controller_slot);
+        app.connect_activate(move |app| {
+            let ctrl = {
+                let mut guard = slot.borrow_mut();
+                guard
+                    .get_or_insert_with(|| ui::window::AppController::build(app))
+                    .clone()
+            };
+            ctrl.window().present();
+        });
+    }
+
+    {
+        let slot = Rc::clone(&controller_slot);
+        app.connect_open(move |app, files, _hint| {
+            let ctrl = {
+                let mut guard = slot.borrow_mut();
+                guard
+                    .get_or_insert_with(|| ui::window::AppController::build(app))
+                    .clone()
+            };
+            ctrl.window().present();
+            let paths: Vec<PathBuf> = files.iter().filter_map(|f| f.path()).collect();
+            if !paths.is_empty() {
+                ctrl.open_external_paths(&paths);
+            }
+        });
+    }
 
     app.run();
 }
@@ -264,7 +291,45 @@ mod tests {
             .unwrap();
         assert_eq!(sunset_after.caption, "Golden hour in Norway fjord");
 
+        // DB path lookup enriches known items and ignores unknown paths.
+        let lookup = db.get_media_by_paths(&[
+            sunset_after.path.clone(),
+            "/nonexistent/external.jpg".to_string(),
+        ]);
+        assert_eq!(lookup.len(), 1);
+        let hit = lookup.get(&sunset_after.path).unwrap();
+        assert_eq!(hit.id, sunset_after.id);
+        assert_eq!(hit.caption, "Golden hour in Norway fjord");
+
+        // Ephemeral item_id <= 0 guards do not fail.
+        assert_eq!(db.set_hearts(0, 3).unwrap(), 3);
+        db.set_caption(0, "ignored").unwrap();
+        db.set_subtitle(0, &SubtitlePref::default()).unwrap();
+        assert_eq!(db.get_subtitle(0), SubtitlePref::default());
+
         let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn scan_siblings_is_non_recursive_and_sorted() {
+        use crate::scanner::scan_siblings;
+
+        let root = std::env::temp_dir().join(format!("locket_siblings_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let nested = root.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        std::fs::write(root.join("zebra.mp4"), b"z").unwrap();
+        std::fs::write(root.join("Alpha.jpg"), b"a").unwrap();
+        std::fs::write(root.join("anim.gif"), b"g").unwrap();
+        std::fs::write(root.join("readme.txt"), b"txt").unwrap();
+        std::fs::write(nested.join("hidden.png"), b"n").unwrap();
+
+        let siblings = scan_siblings(&root);
+        let names: Vec<&str> = siblings.iter().map(|e| e.file_name.as_str()).collect();
+        assert_eq!(names, vec!["Alpha.jpg", "anim.gif", "zebra.mp4"]);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
