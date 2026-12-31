@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,7 +16,7 @@ use crate::db::{Database, SyncStats};
 use crate::model::{
     format_duration, MediaFilter, MediaItem, MediaKind, SearchScope, SortField, ThemeMode,
 };
-use crate::scanner::sync_folders_in_db;
+use crate::scanner::{scan_siblings, scanned_entry_for_file, sync_folders_in_db};
 use crate::search::fuzzy_filter_indices;
 use crate::thumbs::{ThumbRequest, ThumbnailPool};
 use crate::ui::lightbox::{LightboxCallbacks, LightboxView};
@@ -98,7 +98,7 @@ pub struct AppController {
 }
 
 impl AppController {
-    pub fn build(app: &gtk4::Application) -> gtk4::ApplicationWindow {
+    pub fn build(app: &gtk4::Application) -> Self {
         let db = Database::open_default().expect("Failed to open local SQLite library");
         let initial_theme = db.get_theme();
         let initial_caption_vis = db.get_show_caption();
@@ -578,7 +578,88 @@ impl AppController {
         ctrl.refresh_folders();
         ctrl.reload_media_from_db();
 
-        window
+        ctrl
+    }
+
+    pub fn window(&self) -> &gtk4::ApplicationWindow {
+        &self.window
+    }
+
+    /// Opens one or more files (or a directory) passed from the OS file manager or CLI
+    /// directly inside the Lightbox, including sibling media files in the same folder
+    /// so the user can immediately scroll-to-surf.
+    pub fn open_external_paths(&self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+
+        let (entries, target_path) = if paths.len() == 1 {
+            let p = &paths[0];
+            let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+            if canon.is_dir() {
+                (scan_siblings(&canon), None)
+            } else if let Some(single) = scanned_entry_for_file(&canon) {
+                let siblings = canon
+                    .parent()
+                    .map(scan_siblings)
+                    .unwrap_or_default();
+                let target_str = single.path.clone();
+                if siblings.iter().any(|e| e.path == target_str) {
+                    (siblings, Some(target_str))
+                } else {
+                    (vec![single], Some(target_str))
+                }
+            } else {
+                return;
+            }
+        } else {
+            let mut list = Vec::new();
+            for p in paths {
+                let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+                if let Some(entry) = scanned_entry_for_file(&canon) {
+                    list.push(entry);
+                }
+            }
+            (list, None)
+        };
+
+        if entries.is_empty() {
+            return;
+        }
+
+        let raw_paths: Vec<String> = entries.iter().map(|e| e.path.clone()).collect();
+        let known = self.db.borrow().get_media_by_paths(&raw_paths);
+
+        let items: Vec<MediaItem> = entries
+            .into_iter()
+            .map(|e| {
+                if let Some(existing) = known.get(&e.path) {
+                    existing.clone()
+                } else {
+                    MediaItem {
+                        id: 0,
+                        folder_id: 0,
+                        path: e.path,
+                        file_name: e.file_name,
+                        kind: e.kind,
+                        size_bytes: e.size_bytes,
+                        modified_ts: e.modified_ts,
+                        duration_secs: None,
+                        hearts: 0,
+                        caption: String::new(),
+                    }
+                }
+            })
+            .collect();
+
+        let start_idx = target_path
+            .as_deref()
+            .and_then(|tp| items.iter().position(|it| it.path == tp))
+            .unwrap_or(0);
+
+        if let Some(ref lb) = *self.lightbox.borrow() {
+            lb.open(items, start_idx);
+        }
     }
 
     fn apply_theme(&self, theme: ThemeMode) {

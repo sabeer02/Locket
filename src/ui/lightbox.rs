@@ -1860,9 +1860,22 @@ impl LightboxView {
         self.prev_btn.set_visible(total > 1);
         self.next_btn.set_visible(total > 1);
 
+        let indexed = item.id > 0;
+        self.heart_main_btn.set_sensitive(indexed);
+        self.heart_main_btn.set_tooltip_text(Some(if indexed {
+            "Add heart (+1) — Hover to reduce or reset"
+        } else {
+            "Add this folder to Locket to save hearts"
+        }));
         self.refresh_heart_ui(item.hearts);
 
         self.updating_caption.set(true);
+        self.caption_entry.set_sensitive(indexed);
+        self.caption_entry.set_placeholder_text(Some(if indexed {
+            "Write your thoughts about this media..."
+        } else {
+            "Add this folder to Locket to save captions..."
+        }));
         self.caption_entry.set_text(&item.caption);
         self.caption_saved_label.set_text("");
         self.updating_caption.set(false);
@@ -1974,6 +1987,9 @@ impl LightboxView {
             let Some(item) = items.get_mut(self.current_index.get()) else {
                 return;
             };
+            if item.id <= 0 {
+                return;
+            }
             item.hearts = if reset {
                 0
             } else {
@@ -1995,6 +2011,9 @@ impl LightboxView {
             let Some(item) = items.get_mut(self.current_index.get()) else {
                 return;
             };
+            if item.id <= 0 {
+                return;
+            }
             if item.caption == text {
                 None
             } else {

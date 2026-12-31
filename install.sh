@@ -73,10 +73,11 @@ cat > "${DESKTOP_FILE}" << EOF
 Type=Application
 Name=${APP_NAME}
 Comment=Fast, minimalist media viewer for photos, GIFs, and videos
-Exec=${BIN_DIR}/locket
+Exec=${BIN_DIR}/locket %U
 Icon=${APP_ID}
 Terminal=false
 Categories=Graphics;AudioVideo;Viewer;
+MimeType=image/jpeg;image/jpg;image/png;image/gif;image/webp;image/bmp;image/tiff;image/avif;video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/x-m4v;video/x-flv;video/x-ms-wmv;video/3gpp;video/mp2t;video/mpeg;video/ogg;video/x-ogm+ogg;
 StartupWMClass=${APP_ID}
 StartupNotify=true
 EOF
